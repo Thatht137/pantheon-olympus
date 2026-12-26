@@ -124,7 +124,7 @@ cargo build --locked --offline --release
 
 仅处理本地授权根。支持不超过 1 MiB 的 UTF-8 txt、md、rst、log、csv、tsv、org、tex 正文。中文按子串检索，英文缩写按 ASCII 忽略大小写。引用式查询支持明确的关键词、筛选器和部分中文获奖问题。`i` 始终在工作区内检索。`I` 可在逐次确认后向可信的本机模型提问。模型、语言包、Git 和外部情报库按需自备。没有云端接口、遥测或自动启动器。
 
-[隐私](PRIVACY.md)　[安全](SECURITY.md)　[依赖](DEPENDENCIES.txt)　[许可选择](LICENSE-OPTIONS.md)　[变更](CHANGELOG.md)
+[隐私](PRIVACY.md)　[安全](SECURITY.md)　[依赖](DEPENDENCIES.txt)　[MIT](LICENSE)　[变更](CHANGELOG.md)
 
-项目源码的许可证待作者选定。第三方字体和图标各自适用随附许可。
+Olympus 源码采用 MIT 许可证。第三方字体和图标沿用[各自的许可](LICENSE-OPTIONS.md)。
 

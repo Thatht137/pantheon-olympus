@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = [
-    "README.md", "PRIVACY.md", "SECURITY.md", "LICENSE-OPTIONS.md",
+    "README.md", "PRIVACY.md", "SECURITY.md", "LICENSE", "LICENSE-OPTIONS.md",
     "CHANGELOG.md", "docs/catalog.md", "docs/tui.md", "docs/TESTING.md", "config.example.env",
     "DEPENDENCIES.txt", "docs/extensions.md", "scripts/snapshot.py",
 ]

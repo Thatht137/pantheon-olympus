@@ -1,6 +1,9 @@
-# 许可选择待定
+# 许可范围
 
-作者尚未指定本项目的开源许可证，当前没有授予对外再分发许可。可考虑 MIT 的简短宽松条款、Apache-2.0 的明确专利条款，或 GPL-3.0 的相同许可要求。确定后再补充正式许可文件和发布元数据。
+Olympus 源码采用 [MIT 许可证](LICENSE)，分发时保留版权和许可声明。
 
-依赖及其许可证标识见 DEPENDENCIES.txt。公开分发前要按具体版本核对许可证原文、版权声明、NOTICE 和随附二进制依赖。演示位图和文案由项目内的合成生成器提供，未打包个人材料。软件许可不自动适用于用户档案中的论文、照片、简历或网页摘录。
+- TT2020 Style E 字体采用 [SIL Open Font License](assets/TT2020-OFL.txt)。
+- Fluent System Icons 采用 [Microsoft MIT 许可证](assets/Fluent-MIT.txt)。
+- 其他依赖的版本和许可见 [DEPENDENCIES.txt](DEPENDENCIES.txt)。
 
+软件许可不覆盖个人档案和原件。

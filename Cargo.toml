@@ -2,6 +2,7 @@
 name = "olympus"
 version = "1.0.1"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "P.A.N.T.H.E.O.N. personal archive and project workbench"
 
