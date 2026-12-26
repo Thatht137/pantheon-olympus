@@ -1,0 +1,39 @@
+[package]
+name = "olympus"
+version = "1.0.1"
+edition = "2021"
+publish = false
+description = "P.A.N.T.H.E.O.N. personal archive and project workbench"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+ctrlc = "3"
+ratatui = "0.29"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security",
+    "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation", "Win32_System_Environment",
+    "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Ime", "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[profile.release]
+strip = true
+lto = "thin"
+
