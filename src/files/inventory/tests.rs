@@ -2,7 +2,7 @@ use super::*;
 
 fn fixture() -> Result<(tempfile::TempDir, Connection, PathBuf)> {
     let temp = tempfile::tempdir()?;
-    let root = temp.path().join("个人素材");
+    let root = normalized(temp.path())?.join("个人素材");
     fs::create_dir(&root)?;
     let db = Connection::open_in_memory()?;
     crate::db::migrate(&db)?;

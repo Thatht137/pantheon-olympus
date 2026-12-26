@@ -3,7 +3,7 @@ use tempfile::TempDir;
 
 fn fixture() -> Result<(TempDir, Connection, PathBuf)> {
     let temp = tempfile::tempdir()?;
-    let root = temp.path().join("星桥资料");
+    let root = normalized(temp.path())?.join("星桥资料");
     fs::create_dir(&root)?;
     let db = Connection::open_in_memory()?;
     crate::db::migrate(&db)?;
@@ -282,7 +282,10 @@ fn workspace_and_untrusted_formats() -> Result<()> {
     assert!(!find_path(&db, &script, true, None)?.1["original"]
         .as_bool()
         .unwrap());
-    assert_eq!(find_path(&db, &photo, false, None)?.0, temp.path());
+    assert_eq!(
+        find_path(&db, &photo, false, None)?.0,
+        normalized(temp.path())?
+    );
     assert!(find_path(&db, &photo, true, None)?.0.is_file());
     assert!(find_path(&db, &photo, true, Some("other.bmp")).is_err());
     fs::write(temp.path().join("001.bmp"), [3, 4, 5])?;
