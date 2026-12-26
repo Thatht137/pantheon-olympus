@@ -3,6 +3,7 @@ mod assist;
 mod desk;
 mod edit;
 mod editor;
+mod harness;
 mod icons;
 mod paint;
 #[cfg(test)]

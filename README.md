@@ -1,5 +1,5 @@
 # P.A.N.T.H.E.O.N. 万神殿
-## Project 00 — Olympus v1.0.1
+## Project 00 — Olympus v1.0.2
 
 Built for one. Open to everyone.  
 为一人而生，向所有人开放。
@@ -41,6 +41,10 @@ Windows 解压后双击 Olympus.exe，在独立工作台中选择“演示”。
 
 更多操作见 [工作台指南](docs/tui.md)、[档案、证据与检索命令](docs/catalog.md) 和 [工具与本机扩展](docs/extensions.md)。帮助 → 关于包含名称与理念、另一种解释。按 F3 切换六套配色。浅色示例为 `--demo --theme vellum`，默认主题为 Obsidian Gold。可用 `--lang en` 切换界面，`--no-color` 或环境变量 `NO_COLOR` 关闭颜色。
 
+## 接入整理工具
+
+使用 Codex 等 MCP 客户端时，在文件页按 `m` 标记文件，按 `g` 预览并授权。客户端返回建议后，再按 `g` 审核。也可以选中已有档案交接已核实字段。连接方式与命令见 [MCP 交接](docs/harness.md)。
+
 ## 安装与存储
 
 - Windows 独立窗口在导航时直接读取快捷键，在搜索、录入和命令筛选时接收输入法文字。`q` 或 `Q` 退出。输入框里的字母保留原样。
@@ -53,7 +57,7 @@ Windows 解压后双击 Olympus.exe，在独立工作台中选择“演示”。
 
 ## 本机文件
 
-在自己的工作区按 `F5` 浏览本机文件，按 `/` 搜索名称和路径，`Enter` 查看详情，`o` 定位到父目录。文件页按需读取，每页 128 项。没有档案但已有文件目录时，启动后直接打开这一页。
+在自己的工作区按 `F5` 浏览本机文件，按 `/` 搜索名称和路径，`Enter` 查看详情，`o` 定位到父目录。文件页按需读取，每页 128 项。启动进入总览。已有专题原件时，F5 默认列出精选文件，按 `a` 在精选与全部之间切换。在档案中按 `f` 只看这条档案的原件。
 
 ```sh
 olympus --workspace sandbox init
@@ -122,7 +126,7 @@ cargo build --locked --offline --release
 
 ## 当前边界
 
-仅处理本地授权根。支持不超过 1 MiB 的 UTF-8 txt、md、rst、log、csv、tsv、org、tex 正文。中文按子串检索，英文缩写按 ASCII 忽略大小写。引用式查询支持明确的关键词、筛选器和部分中文获奖问题。`i` 始终在工作区内检索。`I` 可在逐次确认后向可信的本机模型提问。模型、语言包、Git 和外部情报库按需自备。没有云端接口、遥测或自动启动器。
+仅处理本地授权根。支持不超过 1 MiB 的 UTF-8 txt、md、rst、log、csv、tsv、org、tex 正文。中文按子串检索，英文缩写按 ASCII 忽略大小写。引用式查询支持明确的关键词、筛选器和部分中文获奖问题。`i` 始终在工作区内检索。`I` 可在逐次确认后向可信的本机模型提问。模型、语言包、Git 和外部情报库按需自备。Olympus 不连接云端模型，不采集遥测。外部客户端可能使用远程模型，交接前请核对材料和客户端配置。
 
 [隐私](PRIVACY.md)　[安全](SECURITY.md)　[依赖](DEPENDENCIES.txt)　[MIT](LICENSE)　[变更](CHANGELOG.md)
 

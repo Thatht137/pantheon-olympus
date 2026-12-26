@@ -203,7 +203,7 @@ fn tools_are_isolated_in_demo() {
     let profiles = lab.ok("demo", &["prometheus", "星桥 传感 year:2027"]);
     assert!(!profiles["rows"].as_array().unwrap().is_empty());
     let report = lab.ok("demo", &["doctor"]);
-    assert_eq!(report["schema"], 4);
+    assert_eq!(report["schema"], 5);
     assert_eq!(report["cloud"], false);
     for args in [
         vec!["prometheus", "--source", "not-a-snapshot"],
@@ -251,15 +251,87 @@ fn upgrade_backup_remains_compatible_and_grants_do_not_restore() {
         2
     );
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("UPDATE records SET privacy='request';INSERT INTO settings VALUES('prometheus','example.sqlite');").unwrap();
+    db.execute_batch("UPDATE records SET privacy='request';INSERT INTO settings VALUES('prometheus','example.sqlite');
+        INSERT INTO handoffs(token,kind,target,digest,expires) VALUES('grant','record','e','example',unixepoch()+900);").unwrap();
     drop(db);
     let backup = lab.ok("stage", &["backup"]);
     lab.ok("beta", &["restore", backup["backup"].as_str().unwrap()]);
     assert_eq!(lab.ok("beta", &["doctor"])["prometheus"], false);
+    assert_eq!(
+        lab.ok("beta", &["harness", "list"])["items"],
+        serde_json::json!([])
+    );
     assert_eq!(lab.ok("beta", &["show", "e"])["privacy"], "local");
     assert_eq!(lab.ok("stage", &["show", "e"])["privacy"], "request");
     lab.ok("before", &["restore", snapshot.to_str().unwrap()]);
     assert_eq!(lab.ok("before", &["show", "e"])["title"], "蓝桥");
+}
+
+#[test]
+fn stdio_exposes_only_the_approved_queue() {
+    use std::io::Write;
+    let lab = Lab::new();
+    lab.ok("scratch", &["init"]);
+    lab.ok(
+        "scratch",
+        &["create", r#"{"kind":"idea","title":"内部标记"}"#],
+    );
+    assert!(!lab.run("demo", &["mcp"]).status.success());
+    let mut server = Command::new(
+        std::env::var_os("OLYMPUS_TEST_EXE")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_olympus").into()),
+    )
+    .current_dir(lab.0.path())
+    .env("OLYMPUS_HOME", lab.root())
+    .args(["--workspace", "scratch", "mcp"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    for msg in [
+        r#"{"jsonrpc":"2.0","id":0,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"olympus_collect","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"olympus_propose","arguments":{"ticket":"unknown","action":"tag","value":"x"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"apply","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"olympus_collect","arguments":{"path":"private"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+        "not json",
+    ] {
+        writeln!(input, "{msg}").unwrap();
+    }
+    drop(input);
+    let run = server.wait_with_output().unwrap();
+    assert!(run.status.success());
+    let output = String::from_utf8(run.stdout).unwrap();
+    assert!(!output.contains("内部标记"));
+    assert!(run.stderr.is_empty());
+    let replies: Vec<Value> = output
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 9);
+    assert_eq!(replies[0]["error"]["code"], -32002);
+    assert_eq!(replies[1]["id"], "a");
+    assert_eq!(replies[1]["result"]["protocolVersion"], "2025-11-25");
+    let tools = replies[2]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["name"], "olympus_collect");
+    assert_eq!(tools[1]["name"], "olympus_propose");
+    assert_eq!(
+        replies[3]["result"]["content"][0]["text"],
+        r#"{"materials":[]}"#
+    );
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert_eq!(replies[5]["error"]["code"], -32602);
+    assert_eq!(replies[6]["result"]["isError"], true);
+    assert_eq!(replies[7]["result"], serde_json::json!({}));
+    assert_eq!(replies[8]["error"]["code"], -32700);
+    assert!(!lab.root().join("personal").exists());
 }
 
 #[test]

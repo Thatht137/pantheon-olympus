@@ -95,6 +95,18 @@ def check(binary, out, base):
         else:
             client.close()
             raise SystemExit("unexpected loopback request")
+    rpc = [
+        {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+         "clientInfo": {"name": "sample", "version": "1"}}},
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/call", "params": {"name": "olympus_collect", "arguments": {}}},
+    ]
+    messages = "".join(json.dumps({"jsonrpc": "2.0", **row}) + "\n" for row in rpc)
+    client = subprocess.run([binary, "--workspace", "personal", "mcp"], env=env, cwd=base,
+                            input=messages.encode(), capture_output=True, check=True, timeout=60)
+    audit("mcp", client.stdout + client.stderr)
+    result = json.loads(client.stdout.splitlines()[-1])["result"]
+    assert not result["isError"] and json.loads(result["content"][0]["text"]) == {"materials": []}
     for workspace in ["personal", "demo"]:
         for fmt in ["markdown", "json"]:
             run(workspace, "export", "--format", fmt)

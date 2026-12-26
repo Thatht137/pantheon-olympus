@@ -11,6 +11,26 @@ fn fixture() -> Result<(TempDir, Connection, PathBuf)> {
     Ok((temp, db, root))
 }
 
+#[test]
+fn project_directory_is_located_without_scan_or_move_rights() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = normalized(temp.path())?.join("合成目录");
+    fs::create_dir(&dir)?;
+    let db = Connection::open_in_memory()?;
+    crate::db::migrate(&db)?;
+    db.execute(
+        "INSERT INTO records(id,kind,title) VALUES('x','project','合成项目')",
+        [],
+    )?;
+    db.execute("INSERT INTO project_paths VALUES('x',?,0)", [text(&dir)?])?;
+    assert_eq!(find_path(&db, "x", false, None)?.0, dir);
+    assert!(find_path(&db, "x", false, Some("not-a-project")).is_err());
+    assert!(find_path(&db, "x", true, None).is_err());
+    assert_eq!(count(&db, "SELECT count(*) FROM roots")?, 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM inventory_sources")?, 0);
+    Ok(())
+}
+
 fn refresh(db: &Connection) -> Result<Value> {
     scan(db, &AtomicBool::new(false), |_| {})
 }

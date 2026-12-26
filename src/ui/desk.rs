@@ -17,7 +17,7 @@ use ratatui::{
 use rusqlite::{Connection, InterruptHandle};
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -94,6 +94,9 @@ const FILE_PAGE: usize = 128;
 
 #[derive(Default)]
 struct FileCursor {
+    collection: Option<String>,
+    marked: BTreeMap<i64, i64>,
+    can_switch: bool,
     target: usize,
     slot: usize,
     pending: Option<String>,
@@ -133,15 +136,24 @@ impl FileCursor {
     }
 }
 
-fn file_page(db: &Connection, query: &str, offset: usize, stop: &AtomicBool) -> Result<Value> {
+fn file_page(
+    db: &Connection,
+    query: &str,
+    scope: Option<&str>,
+    offset: usize,
+    stop: &AtomicBool,
+) -> Result<Value> {
     if stop.load(Ordering::Relaxed) {
         return Ok(Value::Null);
     }
-    let data = crate::files::inventory::list(db, query, offset, FILE_PAGE)?;
+    let read = |base| match scope {
+        Some(id) => crate::files::inventory::collection(db, id, query, base, FILE_PAGE),
+        None => crate::files::inventory::list(db, query, base, FILE_PAGE),
+    };
+    let data = read(offset)?;
     let total = data["total"].as_u64().unwrap_or_default() as usize;
     if total > 0 && offset >= total && !stop.load(Ordering::Relaxed) {
-        let last = (total - 1) / FILE_PAGE * FILE_PAGE;
-        return crate::files::inventory::list(db, query, last, FILE_PAGE);
+        return read((total - 1) / FILE_PAGE * FILE_PAGE);
     }
     Ok(data)
 }
@@ -227,6 +239,36 @@ impl Desk {
     fn current(&self) -> Option<&Value> {
         array(&self.data, "rows").get(*self.visible.get(self.pos)?)
     }
+    fn file_key(row: &Value) -> Option<i64> {
+        row["id"]
+            .as_i64()
+            .or_else(|| row["reference"].as_i64().map(|n| -n))
+    }
+    pub fn clear_marks(&mut self) {
+        self.files.marked.clear();
+    }
+    pub fn selected_files(&self, db: &Connection) -> Result<Vec<String>> {
+        if self.files.marked.is_empty() {
+            return Ok(self
+                .inventory_id(db)?
+                .map(|id| id.to_string())
+                .into_iter()
+                .collect());
+        }
+        Ok(self.files.marked.values().map(i64::to_string).collect())
+    }
+    pub fn inventory_id(&self, db: &Connection) -> Result<Option<i64>> {
+        let Some(row) = self
+            .current()
+            .filter(|_| !self.demo && self.page == Page::Files && !self.loading())
+        else {
+            return Ok(None);
+        };
+        if let Some(reference) = row["reference"].as_i64() {
+            return crate::files::inventory::linked_item(db, reference).map(Some);
+        }
+        Ok(row["id"].as_i64())
+    }
     fn live(&self) -> bool {
         self.page == Page::Processes && !self.demo && self.failure.is_empty()
     }
@@ -247,6 +289,10 @@ impl Desk {
                 if !local || query.is_empty() {
                     return true;
                 }
+                if self.page == Page::Processes {
+                    let name = format!("{} pid {}", field(r, "title").to_lowercase(), r["pid"]);
+                    return query.split_whitespace().all(|word| name.contains(word));
+                }
                 let haystack = format!(
                     "{} {} {}",
                     field(r, "title"),
@@ -259,6 +305,26 @@ impl Desk {
             .map(|(i, _)| i)
             .collect();
         self.pos = self.pos.min(self.len().saturating_sub(1));
+    }
+
+    fn sample(&mut self, mut result: Result<Value>) {
+        // 定时采样只更新数值，新进程排在末尾。
+        if let Ok(data) = &mut result {
+            if let Some(rows) = data["rows"].as_array_mut() {
+                let order: HashMap<_, _> = array(&self.data, "rows")
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| ((row["pid"].as_u64(), field(row, "title")), i))
+                    .collect();
+                rows.sort_by_key(|row| {
+                    order
+                        .get(&(row["pid"].as_u64(), field(row, "title")))
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                });
+            }
+        }
+        self.accept(result);
     }
 
     pub fn accept(&mut self, result: Result<Value>) {
@@ -327,6 +393,7 @@ impl Desk {
         let interrupt = Arc::clone(&self.files.interrupt);
         let query = self.query.clone();
         let offset = self.files.offset();
+        let scope = self.files.collection.clone();
         self.waiting = Some(thread::Builder::new().name("olympus-files".into()).spawn(
             move || {
                 if stop.load(Ordering::Relaxed) {
@@ -336,7 +403,7 @@ impl Desk {
                 if let Ok(mut slot) = interrupt.lock() {
                     *slot = Some(conn.get_interrupt_handle());
                 }
-                file_page(&conn, &query, offset, &stop)
+                file_page(&conn, &query, scope.as_deref(), offset, &stop)
             },
         )?);
         Ok(())
@@ -352,7 +419,13 @@ impl Desk {
             Page::Devices => self.accept(monitor::devices(self.demo)),
             Page::Files if self.demo => self.accept(demo_files(db, &self.query)),
             Page::Files if db.path().is_none_or(str::is_empty) => {
-                self.accept(file_page(db, &self.query, self.files.offset(), &self.stop));
+                self.accept(file_page(
+                    db,
+                    &self.query,
+                    self.files.collection.as_deref(),
+                    self.files.offset(),
+                    &self.stop,
+                ));
             }
             Page::Files => self.request_files(name.to_owned())?,
             _ if self.demo || db.path().is_none_or(str::is_empty) => {
@@ -392,7 +465,7 @@ impl Desk {
             }
         } else if self.live() && Instant::now() >= self.next {
             let result = self.sampler.sample(false);
-            self.accept(result);
+            self.sample(result);
         }
     }
 
@@ -425,6 +498,35 @@ impl Desk {
 impl App<'_> {
     pub fn open_desk(&mut self, page: Page) -> Result<()> {
         let mut desk = Desk::new(page, self.demo());
+        if page == Page::Files
+            && !self.demo()
+            && self
+                .db
+                .prepare("SELECT 1 FROM inventory_refs LIMIT 1")?
+                .exists([])?
+        {
+            desk.files.can_switch = true;
+            desk.files.collection = Some(String::new());
+        }
+        desk.refresh(self.db, self.name)?;
+        self.previous_desk = None;
+        self.desk = Some(desk);
+        Ok(())
+    }
+
+    pub fn originals(&mut self) -> Result<()> {
+        if self.demo() || self.record["originals"].as_u64().unwrap_or(0) == 0 {
+            return Ok(());
+        }
+        let mut desk = Desk::new(Page::Files, false);
+        desk.files.collection = Some(self.id().to_owned());
+        if let Some(title) = self
+            .rows
+            .get(self.pos)
+            .and_then(|r| r["source_title"].as_str())
+        {
+            desk.query = title.to_owned();
+        }
         desk.refresh(self.db, self.name)?;
         self.previous_desk = None;
         self.desk = Some(desk);
@@ -465,6 +567,27 @@ impl App<'_> {
             Key::Right | Key::Tab | Key::Char('l') => {
                 self.open_desk(PAGES[(i + 1) % PAGES.len()])?
             }
+            Key::Char('m') if page == Page::Files && !desk.demo => {
+                if let (Some(key), Some(id)) = (
+                    desk.current().and_then(Desk::file_key),
+                    desk.inventory_id(self.db)?,
+                ) {
+                    if desk.files.marked.remove(&key).is_none() {
+                        anyhow::ensure!(desk.files.marked.len() < 25, "每次至多选择 25 项");
+                        desk.files.marked.insert(key, id);
+                    }
+                }
+            }
+            Key::Char('a') if page == Page::Files && desk.files.can_switch => {
+                desk.clear_marks();
+                desk.files.collection = desk.files.collection.is_none().then(String::new);
+                desk.pos = 0;
+                desk.files.target = 0;
+                desk.files.slot = 0;
+                desk.data = Value::Null;
+                desk.visible.clear();
+                desk.refresh(self.db, self.name)?;
+            }
             Key::Char('7') if page == Page::Files => {}
             Key::Char(c @ '1'..='7') => self.open_desk(PAGES[c as usize - '1' as usize])?,
             Key::Up
@@ -497,13 +620,16 @@ impl App<'_> {
                 desk.refresh(self.db, self.name)?;
             }
             Key::Char('/') => self.prompt(Input::DeskSearch),
+            Key::Char('g') if page == Page::Files && !desk.demo => {
+                self.command(Command::Handoff)?
+            }
             Key::Char('p') if page == Page::Prometheus && !desk.demo => {
                 self.command(Command::Snapshot)?
             }
             Key::Char('x') => self.command(Command::Cancel)?,
             Key::Char('?') => self.command(Command::Keys)?,
             Key::Char('o') if page == Page::Files && !desk.demo && !desk.loading() => {
-                if let Some(id) = desk.current().and_then(|row| row["id"].as_i64()) {
+                if let Some(id) = desk.inventory_id(self.db)? {
                     crate::files::locate_inventory(self.db, id)?;
                 }
             }
@@ -620,7 +746,19 @@ impl Desk {
             .unwrap_or_else(|_| raw.to_owned())
     }
     fn title(&self, l: Look) -> String {
-        let mut title = self.page.title(l).to_owned();
+        let mut title = match self.files.collection.as_deref() {
+            Some("") => l.t("精选文件", "Selected files"),
+            Some(_) => l.t("原件", "Originals"),
+            None => self.page.title(l),
+        }
+        .to_owned();
+        if !self.files.marked.is_empty() {
+            title.push_str(&format!(
+                "  {} {}",
+                l.t("已选", "Selected"),
+                self.files.marked.len()
+            ));
+        }
         if let Some(year) = self.year {
             title.push_str(&format!(
                 "  {}",
@@ -940,7 +1078,15 @@ impl Desk {
             let active = i + start == self.pos;
             let base = if active { l.selected() } else { l.panel() };
             let highlight = if active { l.gold() } else { l.ice() };
-            let marker = if active { "▸ " } else { "  " };
+            let marked = self.page == Page::Files
+                && Self::file_key(row).is_some_and(|id| self.files.marked.contains_key(&id));
+            let marker = if marked {
+                "+ "
+            } else if active {
+                "▸ "
+            } else {
+                "  "
+            };
             let icon = match self.page {
                 Page::Git => icons::FOLDER,
                 Page::Revisit | Page::Yearbook => kind_icon(field(row, "kind")),
@@ -1225,12 +1371,28 @@ impl Desk {
             if !self.demo && self.current().is_some() && !self.loading() {
                 hints.push(("o", l.t("定位", "Locate")));
             }
+            if self.files.can_switch {
+                hints.push((
+                    "a",
+                    if self.files.collection.is_some() {
+                        l.t("全部", "All")
+                    } else {
+                        l.t("精选", "Selected")
+                    },
+                ));
+            }
+            if !self.demo {
+                hints.push(("m", l.t("标记", "Mark")));
+                hints.push(("g", l.t("交接", "MCP")));
+            }
             if self.position().1 > FILE_PAGE {
                 hints.push(("Pg↑↓", l.t("翻页", "Page")));
             }
         }
         hints.push(("Esc", l.t("返回", "Back")));
-        if !self.live() {
+        if self.live() {
+            hints.push(("r", l.t("重排", "Rank")));
+        } else {
             hints.push(("r", l.t("刷新", "Refresh")));
         }
         hints.extend([("F3", l.t("主题", "Theme")), ("q", l.t("退出", "Quit"))]);
@@ -1241,6 +1403,40 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_processes_keep_order_selection_and_filter_until_ranked() {
+        let frame = |pids: &[u32]| {
+            let rows: Vec<_> = pids.iter().enumerate().map(|(rank, pid)| {
+                json!({"pid":pid,"title":"worker","cpu_percent":90-rank,"summary":"125 MiB"})
+            }).collect();
+            Ok(json!({"rows":rows}))
+        };
+        let mut desk = Desk::new(Page::Processes, false);
+        desk.accept(frame(&[11, 22, 33]));
+        desk.pos = 1;
+        desk.sample(frame(&[22, 44, 33, 11]));
+        assert_eq!(desk.pos, 1);
+        assert_eq!(desk.current().unwrap()["pid"], 22);
+        assert_eq!(desk.current().unwrap()["cpu_percent"], 90);
+        assert_eq!(desk.data["rows"][3]["pid"], 44);
+        desk.sample(frame(&[33, 44, 22]));
+        assert_eq!(desk.pos, 0);
+        assert_eq!(desk.current().unwrap()["pid"], 22);
+        desk.accept(frame(&[33, 44, 22]));
+        assert_eq!(desk.pos, 2);
+        desk.query = "WORKER 22".into();
+        desk.filter();
+        desk.sample(frame(&[33, 22]));
+        assert_eq!(desk.len(), 1);
+        assert_eq!(desk.current().unwrap()["pid"], 22);
+        desk.query = "125".into();
+        desk.filter();
+        assert_eq!(desk.len(), 0);
+        desk.query.clear();
+        desk.sample(frame(&[]));
+        assert!(desk.current().is_none());
+    }
 
     fn indexed() -> Result<Connection> {
         let db = Connection::open_in_memory()?;
@@ -1307,6 +1503,61 @@ mod tests {
         assert_eq!(app.desk.as_ref().unwrap().position(), (0, 257));
         app.desk_key(Key::F(5))?;
         assert!(app.desk.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn marked_files_share_one_preview_and_default_to_cancel() -> Result<()> {
+        let db = indexed()?;
+        db.execute("INSERT INTO settings VALUES('mode','local')", [])?;
+        let mut app = App::new(&db, "scratch", Look::new(true, false))?;
+        app.open_desk(Page::Files)?;
+        for key in [
+            Key::Char('m'),
+            Key::PageDown,
+            Key::Char('m'),
+            Key::Char('g'),
+        ] {
+            app.desk_key(key)?;
+        }
+        let enter = || {
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                Key::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ))
+        };
+        app.overlay_event(enter())?;
+        let crate::ui::Overlay::Sheet(sheet) = &app.overlay else {
+            panic!("未显示申请")
+        };
+        assert!(!sheet.yes);
+        assert!(sheet.lines.iter().any(|l| l.contains("样本001.txt")));
+        assert!(sheet.lines.iter().any(|l| l.contains("样本129.txt")));
+        app.overlay_event(enter())?;
+        assert!(crate::harness::queue(&db)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn file_list_starts_curated_and_can_return_to_all() -> Result<()> {
+        let db = indexed()?;
+        let mut app = App::new(&db, "scratch", Look::new(true, false))?;
+        assert!(app.desk.is_none());
+        db.execute_batch("INSERT INTO records(id,kind,title) VALUES('s','study','主题');")?;
+        crate::files::inventory::link(&db, "s", 257)?;
+        app.refresh("")?;
+        app.open_desk(Page::Files)?;
+        let desk = app.desk.as_ref().unwrap();
+        assert_eq!(desk.position(), (0, 1));
+        assert_eq!(desk.inventory_id(&db)?, Some(257));
+        app.desk_key(Key::Char('a'))?;
+        assert_eq!(app.desk.as_ref().unwrap().position(), (0, 257));
+        app.desk_key(Key::Char('a'))?;
+        assert_eq!(app.desk.as_ref().unwrap().position(), (0, 1));
+        app.desk_key(Key::Esc)?;
+        app.originals()?;
+        assert_eq!(app.desk.as_ref().unwrap().position(), (0, 1));
+        assert!(!app.desk.as_ref().unwrap().files.can_switch);
         Ok(())
     }
 

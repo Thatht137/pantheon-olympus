@@ -20,12 +20,27 @@ fn eligible(db: &Connection, id: &str) -> Result<String> {
     local(db)?;
     let (title,kind,blocked):(String,String,bool)=db.query_row("SELECT title,kind,
         EXISTS(SELECT 1 FROM tags t WHERE t.record_id=r.id AND lower(t.tag) IN ('插曲','私人','私密','private','local-only'))
+        OR EXISTS(SELECT 1 FROM highlights h WHERE h.record_id=r.id)
         FROM records r WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     ensure!(
         !blocked
             && matches!(
                 kind.as_str(),
-                "project" | "paper" | "idea" | "experiment" | "award" | "certificate" | "discovery"
+                "project"
+                    | "paper"
+                    | "idea"
+                    | "experiment"
+                    | "award"
+                    | "certificate"
+                    | "discovery"
+                    | "study"
+                    | "book"
+                    | "reading"
+                    | "note"
+                    | "map"
+                    | "exhibit"
+                    | "experience"
+                    | "achievement"
             ),
         "此档案限定本地浏览"
     );

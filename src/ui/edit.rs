@@ -559,6 +559,26 @@ impl App<'_> {
         );
         let mut id = self.id().to_owned();
         match action {
+            Confirm::Share(plan) => {
+                crate::harness::approve(self.db, &plan)?;
+                if let Some(desk) = self.desk.as_mut() {
+                    desk.clear_marks();
+                }
+                self.message = l.t("等待领取", "Ready").into();
+                return Ok(());
+            }
+            Confirm::Revoke(token) => {
+                crate::harness::revoke(self.db, &token)?;
+                self.message = l.t("已移出", "Removed").into();
+                return Ok(());
+            }
+            Confirm::Proposal(plan) => {
+                crate::harness::apply(self.db, &plan)?;
+                self.message = l.t("已采纳", "Accepted").into();
+                if let Some(desk) = self.desk.as_mut() {
+                    desk.refresh(self.db, self.name)?;
+                }
+            }
             Confirm::Access(record, ask) => {
                 ensure!(record == id, "档案选择已变化");
                 crate::model::set_access(self.db, &id, true)?;

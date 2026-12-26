@@ -302,8 +302,8 @@ impl App<'_> {
                         vec![
                             field(&preview, "title").into(),
                             l.t(
-                                "本机模型    每次发送前确认",
-                                "Local model    Confirm each request",
+                                "本机模型与 MCP    每次交接前确认",
+                                "Local model and MCP    Confirm each handoff",
                             )
                             .into(),
                         ],

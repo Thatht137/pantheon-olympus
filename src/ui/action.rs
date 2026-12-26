@@ -1,7 +1,7 @@
 use super::{
     editor::Editor,
     key,
-    work::{array, field, App, Section, Task, SECTIONS},
+    work::{array, field, App, Section, Task},
     Key,
 };
 use crate::files;
@@ -12,6 +12,11 @@ use std::sync::atomic::Ordering;
 
 pub(super) enum Command {
     Palette,
+    Handoff,
+    Share(&'static str, String),
+    Ticket(Value),
+    Proposal(String),
+    Revoke(String),
     Desk(super::desk::Page),
     Ocr,
     Text(bool),
@@ -92,6 +97,9 @@ pub(super) enum Input {
 }
 
 pub(super) enum Confirm {
+    Share(Value),
+    Proposal(Value),
+    Revoke(String),
     Ocr(Box<crate::files::extract::Preview>),
     ClearText(Value),
     Access(String, bool),
@@ -245,6 +253,7 @@ impl App<'_> {
                     l.t("Prometheus 快照", "Prometheus snapshot").into(),
                     Command::Snapshot,
                 ),
+                (l.t("MCP 交接", "MCP handoff").into(), Command::Handoff),
                 (l.t("备份档案", "Back up workspace").into(), Command::Backup),
                 (
                     l.t("预览扫描范围", "Preview scan scope").into(),
@@ -298,6 +307,10 @@ impl App<'_> {
         }
         if !self.demo() {
             items.extend([
+                (
+                    l.t("g  MCP 交接", "g  MCP handoff").into(),
+                    Command::Handoff,
+                ),
                 (
                     format!("{}  c  {}", super::icons::OCR, l.t("文字识别", "OCR")),
                     Command::Ocr,
@@ -401,12 +414,13 @@ impl App<'_> {
             (l.t("?  帮助", "?  Help").into(), Command::Help),
             (l.t("   关于", "   About").into(), Command::About),
         ]);
-        for section in SECTIONS
+        for section in self
+            .sections
             .iter()
             .filter(|s| !matches!(s, Section::Settings | Section::Tools))
         {
             items.push((
-                format!("{}  {}", l.t("前往", "Go to"), section.label(l)),
+                format!("{}  {}", l.t("前往", "Go to"), self.section_name(*section)),
                 Command::Section(*section),
             ));
         }
@@ -418,6 +432,21 @@ impl App<'_> {
         let l = self.look;
         match cmd {
             Palette => self.palette(),
+            Handoff if !self.demo() => self.handoff_menu()?,
+            Share(kind, id) if !self.demo() => self.share_preview(kind, &id)?,
+            Ticket(item) if !self.demo() => self.ticket_menu(item),
+            Proposal(token) if !self.demo() => self.proposal(&token)?,
+            Revoke(token) if !self.demo() => self.sheet(
+                l.t("移出交接队列", "Remove from queue"),
+                vec![l
+                    .t(
+                        "已领取的材料无法收回。",
+                        "Delivered materials cannot be recalled.",
+                    )
+                    .into()],
+                Some(Confirm::Revoke(token)),
+                Some(Handoff),
+            ),
             Desk(page) => self.open_desk(page)?,
             Doctor => {
                 let d = crate::db::doctor(self.db)?;
@@ -554,6 +583,14 @@ impl App<'_> {
                 if !self.demo() {
                     lines.extend([
                         String::new(),
+                        l.t("f  原件    g  MCP 交接", "f  Originals    g  MCP handoff")
+                            .into(),
+                        l.t(
+                            "文件页    a  精选或全部    m  标记",
+                            "Files    a  Selected or all    m  Mark",
+                        )
+                        .into(),
+                        l.t("进程页    r  重排", "Processes    r  Rank").into(),
                         l.t(
                             "r  登记目录   s  预览后扫描   x  取消",
                             "r  Register   s  Preview scan   x  Cancel",
@@ -565,8 +602,8 @@ impl App<'_> {
                         )
                         .into(),
                         l.t(
-                            "m  预览移动或改名   u  撤销",
-                            "m  Preview move or rename   u  Undo",
+                            "档案页    m  移动预览    u  撤销",
+                            "Records    m  Preview move    u  Undo",
                         )
                         .into(),
                         l.t("c  文字识别    I  本机问答", "c  OCR    I  Local model")
@@ -606,7 +643,12 @@ impl App<'_> {
                     .iter()
                     .chain(array(&self.record, "paths"))
                 {
-                    lines.push(format!("[{}]  {}", field(v, "state"), field(v, "path")));
+                    let state = field(v, "state");
+                    lines.push(if state.is_empty() {
+                        field(v, "path").into()
+                    } else {
+                        format!("[{state}]  {}", field(v, "path"))
+                    });
                 }
                 for (_, p) in self
                     .roots
@@ -619,6 +661,9 @@ impl App<'_> {
                     lines.push(l.t("未关联文件。", "No files linked.").into());
                 }
                 self.sheet(l.t("完整路径", "Full paths"), lines, None, None);
+            }
+            Open(false) if self.record["originals"].as_u64().unwrap_or(0) > 0 => {
+                self.originals()?
             }
             Open(original) => {
                 ensure!(
@@ -634,6 +679,12 @@ impl App<'_> {
                             .iter()
                             .filter(|v| v["state"] != "offline"),
                     )
+                    .chain(array(&self.record, "paths").iter().filter(|p| {
+                        !original
+                            && !array(&self.record, "roots")
+                                .iter()
+                                .any(|r| r["path"] == p["path"])
+                    }))
                     .map(|v| {
                         let path = field(v, "path").to_owned();
                         (path.clone(), OpenAt(original, Some(path)))

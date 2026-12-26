@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCS = [
     "README.md", "PRIVACY.md", "SECURITY.md", "LICENSE", "LICENSE-OPTIONS.md",
     "CHANGELOG.md", "docs/catalog.md", "docs/tui.md", "docs/TESTING.md", "config.example.env",
-    "DEPENDENCIES.txt", "docs/extensions.md", "scripts/snapshot.py",
+    "DEPENDENCIES.txt", "docs/extensions.md", "docs/harness.md", "scripts/snapshot.py", "scripts/connect.ps1",
 ]
 RULES = {
     "home": rb"(?i)(?:[a-z]:[\\/]+users[\\/]+(?!public[\\/])[^\\/ \x00\r\n]+[\\/]|[/]home/[^/ \r\n\x00]+/|[/]Users/[^/ \r\n\x00]+/)",

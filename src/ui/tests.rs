@@ -331,6 +331,61 @@ fn themes_change_colors_without_changing_the_record() {
 }
 
 #[test]
+fn local_highlights_keep_children_out_of_the_main_lists() {
+    let db = database();
+    let parent = record(&db, "project", "Harbor");
+    let child = record(&db, "project", "Lantern");
+    let note = record(&db, "note", "航海笔记");
+    let study = record(&db, "study", "星轨观测");
+    let artifact = record(&db, "exhibit", "航海图");
+    let map = record(&db, "map", "潮汐构想");
+    db.execute(
+        "INSERT INTO highlights VALUES(0,?1,'总集','港湾','🧭'),(1,?2,'00','灯塔','🔭')",
+        [&parent, &child],
+    )
+    .unwrap();
+    db.execute("INSERT INTO tags VALUES(?1,'观测'),(?1,'星图')", [&study])
+        .unwrap();
+    let mut app = App::new(&db, "scratch", Look::new(true, false)).unwrap();
+    assert_eq!(app.rows.len(), 5);
+    assert_eq!(app.id(), parent);
+    for width in [61, 90, 132] {
+        keypress(&mut app, Key::Char('1'));
+        let body = screen(&mut app, width, 27);
+        assert!(body.contains("港湾") && body.contains("设置"));
+        keypress(&mut app, Key::Char('2'));
+    }
+    keypress(&mut app, Key::Enter);
+    assert!(app.section == Section::Highlights);
+    assert_eq!(app.rows.len(), 2);
+    keypress(&mut app, Key::Down);
+    assert_eq!(app.id(), child);
+    let body = screen(&mut app, 132, 27);
+    assert!(body.contains("Lantern") && body.contains("灯塔") && body.contains("🔭 00"));
+    for _ in 0..4 {
+        keypress(&mut app, Key::F(2));
+        assert_eq!(app.id(), child);
+    }
+    for (section, id) in [
+        (Section::Projects, parent),
+        (Section::Research, study),
+        (Section::Library, note),
+        (Section::Museum, artifact),
+        (Section::Palace, map),
+    ] {
+        app.navigate(section).unwrap();
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.id(), id);
+    }
+    let demo = App::new(&db, "demo", Look::new(true, false)).unwrap();
+    assert!(!demo.sections.contains(&Section::Highlights));
+    let other = database();
+    let empty = App::new(&other, "local", Look::new(true, false)).unwrap();
+    assert_eq!(empty.sections.len(), 10);
+    assert!(empty.featured.is_none());
+}
+
+#[test]
 fn archive_keeps_type_icons_and_titles_separate() {
     let db = database();
     let kinds = [

@@ -3,6 +3,22 @@ use anyhow::{bail, Result};
 use rusqlite::{params_from_iter, Connection};
 use serde_json::{json, Value};
 
+pub fn shelf(db: &Connection, q: &str) -> Result<Value> {
+    let (predicate, args) = filter(q)?;
+    let sql = format!(
+        "SELECT {RECORD},h.position,h.mark,h.caption,h.symbol,
+         (SELECT count(*) FROM inventory_refs a WHERE a.record_id=r.id) AS originals,
+         (SELECT min(tag) FROM tags t WHERE t.record_id=r.id) AS theme
+         FROM records r LEFT JOIN highlights h ON h.record_id=r.id
+         WHERE {predicate} ORDER BY h.position IS NULL,h.position,
+         CASE WHEN r.kind='project' THEN 0 WHEN r.kind IN ('study','experiment','paper') THEN 1
+              WHEN r.kind IN ('reading','book','note') THEN 2
+              WHEN r.kind IN ('exhibit','award','achievement','experience') THEN 3
+              ELSE 4 END,r.kind,theme,r.title COLLATE NOCASE,r.id"
+    );
+    Ok(Value::Array(rows(db, &sql, params_from_iter(args))?))
+}
+
 pub fn timeline(db: &Connection, q: &str) -> Result<Value> {
     let (predicate, mut args) = filter(q)?;
     let mut dates = String::new();
@@ -16,6 +32,7 @@ pub fn timeline(db: &Connection, q: &str) -> Result<Value> {
     let sql = format!(
         "SELECT {RECORD},e.kind AS event,e.id AS event_id,e.source_id,e.date_value,
             COALESCE(e.precision,'unknown') AS precision,
+            (SELECT v.value FROM evidence v WHERE v.id=e.source_id AND v.record_id=r.id AND v.origin='filename') AS source_title,
             COALESCE(substr(e.date_value,1,4),'日期未知') AS 'group',
             COALESCE(e.date_value,'日期未知')||'  '||COALESCE(e.kind,r.kind) AS detail
          FROM records r LEFT JOIN events e ON e.record_id=r.id

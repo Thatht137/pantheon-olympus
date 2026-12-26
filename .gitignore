@@ -44,12 +44,15 @@
 !/docs/TESTING.md
 !/docs/catalog.md
 !/docs/extensions.md
+!/docs/harness.md
 !/docs/tui.md
 !/migrations/001_core.sql
 !/migrations/002_files.sql
 !/migrations/003_extensions.sql
 !/migrations/004_inventory.sql
+!/migrations/005_collections.sql
 !/scripts/benchmark.py
+!/scripts/connect.ps1
 !/scripts/package.py
 !/scripts/privacy.py
 !/scripts/snapshot.py
@@ -71,6 +74,10 @@
 !/src/files/platform.rs
 !/src/files/scanner.rs
 !/src/files/tests.rs
+!/src/harness.rs
+!/src/harness/
+!/src/harness/protocol.rs
+!/src/harness/tests.rs
 !/src/journal.rs
 !/src/main.rs
 !/src/model.rs
@@ -89,6 +96,7 @@
 !/src/ui/desk.rs
 !/src/ui/edit.rs
 !/src/ui/editor.rs
+!/src/ui/harness.rs
 !/src/ui/icons.rs
 !/src/ui/paint.rs
 !/src/ui/tests.rs

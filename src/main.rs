@@ -3,6 +3,7 @@ mod catalog;
 mod db;
 mod demo;
 mod files;
+mod harness;
 mod journal;
 mod model;
 mod monitor;
@@ -70,6 +71,13 @@ enum Command {
     About {
         #[arg(long)]
         fun: bool,
+    },
+    #[command(about = "以标准输入输出接入 MCP 客户端")]
+    Mcp,
+    #[command(about = "材料授权与建议审核")]
+    Harness {
+        #[command(subcommand)]
+        action: harness::Action,
     },
     #[command(about = "初始化空库，不扫描磁盘")]
     Init,
@@ -454,6 +462,12 @@ fn run(args: Args) -> Result<u8> {
         ui::run(workspace, look, native)?;
         return Ok(0);
     };
+    if matches!(command, Mcp | Harness { .. }) {
+        ensure!(
+            workspace.is_some() && workspace.as_deref() != Some("demo"),
+            "请明确指定本地工作区"
+        );
+    }
     let name = workspace.unwrap_or_else(|| "personal".to_owned());
     if let Restore { source } = command {
         db::restore(&name, &source)?;
@@ -521,6 +535,11 @@ fn run(args: Args) -> Result<u8> {
             value
         }
         Roots => listing(&db, false)?,
+        Mcp => {
+            harness::serve(&db)?;
+            return Ok(0);
+        }
+        Harness { action } => harness::run(&db, action)?,
         Inventory { action } => inventory_action(&db, action)?,
         RemoveRoot { id } => {
             let root = listing(&db, false)?

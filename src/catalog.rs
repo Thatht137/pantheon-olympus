@@ -6,7 +6,7 @@ mod views;
 
 pub use edit::edit;
 pub use report::{ask, export};
-pub use views::{timeline, view};
+pub use views::{shelf, timeline, view};
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::NaiveDate;
@@ -84,6 +84,7 @@ fn filter(q: &str) -> Result<(String, Vec<String>)> {
                     UNION ALL SELECT record_id FROM project_paths WHERE instr(lower(path),{param})
                     UNION ALL SELECT record_id FROM tags WHERE instr(lower(tag),{param})
                     UNION ALL SELECT record_id FROM evidence WHERE instr(lower(value),{param})
+                    UNION ALL SELECT record_id FROM inventory_refs WHERE instr(lower(title),{param})
                     UNION ALL SELECT rf.record_id FROM record_files rf JOIN files f ON f.id=rf.file_id
                       WHERE instr(lower(f.body),{param})
                     UNION ALL SELECT rf.record_id FROM locations l JOIN record_files rf ON rf.file_id=l.file_id
@@ -153,6 +154,18 @@ pub fn get_record(db: &Connection, id: &str) -> Result<Value> {
          ORDER BY precision='unknown',date_value DESC,rowid DESC",
         [id],
     )?);
+    item["originals"] = db
+        .query_row(
+            "SELECT count(*) FROM inventory_refs WHERE record_id=?",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )?
+        .into();
+    if item["originals"] != 0 {
+        item["samples"] = Value::Array(rows(
+            db, "SELECT title FROM inventory_refs WHERE record_id=? ORDER BY title COLLATE NOCASE LIMIT 4", [id]
+        )?);
+    }
     item["evidence"] = get_evidence(db, id)?;
     item["neighbors"] = neighbors(db, id)?;
     item["paths"] = Value::Array(rows(

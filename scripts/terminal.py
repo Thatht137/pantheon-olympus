@@ -103,7 +103,7 @@ def verify(exe, base):
     call("init")
     assert call("inventory", "add", str(source.parent))["files"] == 1
     terminal(env, [*work, "--lang", "en"], [
-        (b"001.txt", b"/"), (b"", b"qQ\r"), (b"matches", b"\x1b"),
+        (b"scratch", b"\x1b[15~"), (b"001.txt", b"/"), (b"", b"qQ\r"), (b"matches", b"\x1b"),
         (b"001.txt", b"Q"),
     ])
     ident = str(call("inventory", "sources")[0]["id"])

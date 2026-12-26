@@ -2,7 +2,7 @@ use super::{ctrl, icons, key, Command, Key, Look, Overlay};
 use crate::{catalog, db, files};
 use anyhow::{anyhow, ensure, Result};
 use crossterm::event::Event;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use std::{
     path::Path,
@@ -67,6 +67,7 @@ impl Lens {
 #[derive(Copy, Clone, PartialEq)]
 pub(super) enum Section {
     Home,
+    Highlights,
     Projects,
     Research,
     Library,
@@ -95,6 +96,7 @@ impl Section {
     pub fn icon(self) -> &'static str {
         match self {
             Self::Home => icons::HOME,
+            Self::Highlights => icons::COMPASS,
             Self::Projects => icons::FOLDER,
             Self::Research => icons::MICROSCOPE,
             Self::Library => icons::BOOKS,
@@ -110,6 +112,7 @@ impl Section {
     pub fn label(self, l: Look) -> &'static str {
         match self {
             Self::Home => l.t("总览", "Overview"),
+            Self::Highlights => l.t("专栏", "Collection"),
             Self::Projects => l.t("全部项目", "Projects"),
             Self::Research => l.t("科研", "Research"),
             Self::Library => l.t("图书馆", "Library"),
@@ -125,10 +128,11 @@ impl Section {
         let kind = field(r, "kind");
         match self {
             Self::Projects => kind == "project",
-            Self::Research => matches!(
-                kind,
-                "paper" | "experiment" | "discovery" | "idea" | "project"
-            ),
+            Self::Research => matches!(kind, "paper" | "study" | "experiment" | "discovery"),
+            Self::Library => matches!(kind, "book" | "reading" | "note" | "paper" | "file"),
+            Self::Museum => matches!(kind, "award" | "exhibit" | "achievement" | "experience"),
+            Self::Palace => matches!(kind, "idea" | "map" | "discovery"),
+            Self::Timeline => kind != "plan" && (kind != "file" || !r["event_id"].is_null()),
             Self::Archived => field(r, "status") == "archived",
             _ => true,
         }
@@ -167,6 +171,8 @@ pub(super) struct App<'a> {
     pub name: &'a str,
     pub look: Look,
     pub section: Section,
+    pub sections: Vec<Section>,
+    pub featured: Option<(String, String, String)>,
     pub nav: usize,
     pub focus: Focus,
     pub lens: Lens,
@@ -207,6 +213,8 @@ impl<'a> App<'a> {
             name,
             look,
             section: Section::Home,
+            sections: SECTIONS.to_vec(),
+            featured: None,
             nav: 0,
             focus: Focus::Results,
             lens: Lens::Tree,
@@ -227,14 +235,25 @@ impl<'a> App<'a> {
             history: vec![],
             return_to: None,
         };
+        if !app.demo() {
+            app.featured = db
+                .query_row(
+                    "SELECT h.record_id,h.caption,r.title FROM highlights h
+                 JOIN records r ON r.id=h.record_id WHERE h.position=0",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if app.featured.is_some() {
+                app.sections.insert(1, Section::Highlights);
+            }
+        }
         app.stats()?;
         app.refresh("")?;
         if app.demo() {
             if let Some(i) = app.rows.iter().position(|r| r["kind"] == "award") {
                 app.select(i)?;
             }
-        } else if app.rows.is_empty() && files::inventory::count(db)? > 0 {
-            app.open_desk(super::desk::Page::Files)?;
         }
         Ok(app)
     }
@@ -248,10 +267,38 @@ impl<'a> App<'a> {
     pub fn id(&self) -> &str {
         field(&self.record, "id")
     }
+    pub fn section_name(&self, section: Section) -> &str {
+        if let (Section::Highlights, Some((_, label, title))) = (section, &self.featured) {
+            self.look.t(label, title)
+        } else {
+            section.label(self.look)
+        }
+    }
+
+    pub fn shelf(&self) -> bool {
+        !self.demo()
+            && match self.section {
+                Section::Home => {
+                    self.featured.is_some() && self.lens == Lens::Tree && self.query.is_empty()
+                }
+                Section::Highlights
+                | Section::Projects
+                | Section::Research
+                | Section::Museum
+                | Section::Library
+                | Section::Palace => self.lens == Lens::Museum,
+                _ => false,
+            }
+    }
+
     pub fn stats(&mut self) -> Result<()> {
         self.kinds = self
             .db
-            .prepare("SELECT kind,count(*) AS n FROM records GROUP BY kind ORDER BY n DESC,kind")?
+            .prepare(
+                "SELECT kind,count(*) AS n FROM records
+            WHERE id NOT IN (SELECT record_id FROM highlights WHERE position>0)
+            GROUP BY kind ORDER BY n DESC,kind",
+            )?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut stmt = self.db.prepare("SELECT id,path FROM roots ORDER BY path")?;
@@ -275,18 +322,65 @@ impl<'a> App<'a> {
                 return self.select(0);
             }
         }
-        let result = catalog::view(
-            self.db,
-            self.lens.key(),
-            &self.query,
-            (!center.is_empty()).then_some(center.as_str()),
-        )?;
+        let result = if self.shelf() {
+            catalog::shelf(self.db, &self.query)?
+        } else {
+            catalog::view(
+                self.db,
+                self.lens.key(),
+                &self.query,
+                (!center.is_empty()).then_some(center.as_str()),
+            )?
+        };
         self.rows = match result {
             Value::Array(rows) => rows,
             _ => vec![],
         };
         if self.lens != Lens::Graph {
-            self.rows.retain(|r| self.section.includes(r));
+            let shelf = self.shelf();
+            let section = self.section;
+            if self.featured.is_some()
+                && !shelf
+                && matches!(
+                    section,
+                    Section::Highlights | Section::Projects | Section::Timeline
+                )
+            {
+                let mut stmt = self
+                    .db
+                    .prepare("SELECT record_id FROM highlights WHERE position>0")?;
+                let children = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+                self.rows.retain(|r| {
+                    let child = children.contains(field(r, "id"));
+                    match section {
+                        Section::Highlights => {
+                            child
+                                || self
+                                    .featured
+                                    .as_ref()
+                                    .is_some_and(|(id, _, _)| id == field(r, "id"))
+                        }
+                        Section::Timeline => !child || !r["event_id"].is_null(),
+                        _ => !child,
+                    }
+                });
+            }
+            self.rows.retain(|r| {
+                if shelf {
+                    if section == Section::Highlights {
+                        return !r["position"].is_null();
+                    }
+                    if r["position"].as_i64().is_some_and(|p| p > 0) || r["status"] == "archived" {
+                        return false;
+                    }
+                    if section == Section::Home && r["kind"] == "file" {
+                        return false;
+                    }
+                }
+                section.includes(r)
+            });
         }
         let pos = self
             .rows
@@ -325,14 +419,19 @@ impl<'a> App<'a> {
             return self.open_desk(super::desk::Page::Processes);
         }
         self.previous_desk = None;
-        let id = self.id().to_owned();
         self.section = section;
-        self.nav = SECTIONS.iter().position(|s| *s == section).unwrap_or(0);
+        self.nav = self
+            .sections
+            .iter()
+            .position(|s| *s == section)
+            .unwrap_or(0);
+        self.query.clear();
         self.focus = Focus::Results;
         self.lens = match section {
-            Section::Home | Section::Library => Lens::Tree,
+            Section::Home => Lens::Tree,
+            Section::Library if self.demo() => Lens::Tree,
             Section::Timeline => Lens::Timeline,
-            Section::Palace => Lens::Graph,
+            Section::Palace if self.demo() => Lens::Graph,
             _ => Lens::Museum,
         };
         self.history.clear();
@@ -344,7 +443,7 @@ impl<'a> App<'a> {
             self.rows.clear();
             return Ok(());
         }
-        self.refresh(&id)
+        self.refresh("")
     }
 
     pub fn search(&mut self, q: String) -> Result<()> {
@@ -503,7 +602,12 @@ impl<'a> App<'a> {
 
     fn move_by(&mut self, step: isize) -> Result<()> {
         match self.focus {
-            Focus::Nav => self.nav = self.nav.saturating_add_signed(step).min(SECTIONS.len() - 1),
+            Focus::Nav => {
+                self.nav = self
+                    .nav
+                    .saturating_add_signed(step)
+                    .min(self.sections.len() - 1)
+            }
             Focus::Results if self.section == Section::Settings => {
                 self.pos = self
                     .pos
@@ -518,12 +622,21 @@ impl<'a> App<'a> {
 
     fn enter(&mut self) -> Result<()> {
         match self.focus {
-            Focus::Nav => self.navigate(SECTIONS[self.nav]),
+            Focus::Nav => self.navigate(self.sections[self.nav]),
             Focus::Results if self.section == Section::Settings => {
                 if let Some((_, action)) = self.settings().into_iter().nth(self.pos) {
                     self.command(action)?;
                 }
                 Ok(())
+            }
+            Focus::Results
+                if matches!(self.section, Section::Home | Section::Projects)
+                    && self
+                        .featured
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| id == self.id()) =>
+            {
+                self.navigate(Section::Highlights)
             }
             Focus::Results if self.lens == Lens::Graph && self.pos != 0 => {
                 let selected = self.id().to_owned();
@@ -581,6 +694,8 @@ impl<'a> App<'a> {
         match code {
             Key::F(4) => self.open_desk(super::desk::Page::Processes)?,
             Key::F(5) => self.open_desk(super::desk::Page::Files)?,
+            Key::Char('f') => self.originals()?,
+            Key::Char('g') if !self.demo() => self.command(Command::Handoff)?,
             Key::Char('I') if !self.demo() => self.command(Command::Model)?,
             Key::Char('c') if !self.demo() => self.command(Command::Ocr)?,
             Key::Char('v') => self.command(Command::Text(false))?,

@@ -570,6 +570,87 @@ pub fn list(db: &Connection, query: &str, offset: usize, limit: usize) -> Result
     Ok(json!({"total":total,"offset":offset,"updated_at":updated_at,"rows":rows}))
 }
 
+pub(super) fn project_folder(db: &Connection, path: &Path) -> Result<PathBuf> {
+    let source = Source::check(db, path)?;
+    ensure!(!source.single, "项目路径必须是目录");
+    Ok(source.path)
+}
+
+pub fn link(db: &Connection, record: &str, item: i64) -> Result<()> {
+    writable(db)?;
+    let n = db.execute(
+        "INSERT INTO inventory_refs(record_id,source_id,directory,title,size,modified_ns)
+         SELECT ?1,d.source_id,d.path,i.title,i.size,i.modified_ns FROM inventory_items i
+         JOIN inventory_directories d ON d.id=i.directory_id WHERE i.id=?2",
+        params![record, item],
+    )?;
+    ensure!(n == 1, "目录索引已变更");
+    Ok(())
+}
+
+pub fn linked_item(db: &Connection, reference: i64) -> Result<i64> {
+    // 目录每次刷新都会换行号，定位前重核原件快照。
+    db.query_row(
+        "SELECT i.id FROM inventory_refs a
+         JOIN inventory_directories d ON d.source_id=a.source_id AND d.path=a.directory
+         JOIN inventory_items i ON i.directory_id=d.id AND i.title=a.title
+           AND i.size=a.size AND i.modified_ns=a.modified_ns WHERE a.id=?",
+        [reference],
+        |r| r.get(0),
+    )
+    .optional()?
+    .context("原件已变化或离线")
+}
+
+pub fn collection(
+    db: &Connection,
+    record: &str,
+    query: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    writable(db)?;
+    let tx = db.unchecked_transaction()?;
+    let mut predicate = String::from("(?1='' OR record_id=?1)");
+    let mut args = vec![record.to_owned()];
+    for word in query.split_whitespace() {
+        args.push(word.to_ascii_lowercase().replace('\\', "/"));
+        predicate.push_str(&format!(
+            " AND instr(lower(replace(directory,'\\','/')||'/'||title),?{})>0",
+            args.len()
+        ));
+    }
+    let source = format!(
+        "SELECT min(id) AS ref,directory,title,size,modified_ns FROM inventory_refs
+         WHERE {predicate} GROUP BY directory,title"
+    );
+    let total: usize = tx.query_row(
+        &format!("SELECT count(*) FROM ({source})"),
+        params_from_iter(&args),
+        |r| r.get(0),
+    )?;
+    let mut rows = Vec::new();
+    if offset < total && limit != 0 {
+        let sql = format!(
+            "{source} ORDER BY title COLLATE NOCASE,directory LIMIT {} OFFSET {offset}",
+            limit.min(1000)
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let mut page = stmt.query(params_from_iter(&args))?;
+        while let Some(r) = page.next()? {
+            let title: String = r.get(2)?;
+            let path = PathBuf::from(r.get::<_, String>(1)?).join(&title);
+            let date = DateTime::<Utc>::from_timestamp_nanos(r.get(4)?).with_timezone(&Local);
+            rows.push(json!({
+                "reference":r.get::<_,i64>(0)?,"title":title,"path":path,
+                "size":r.get::<_,u64>(3)?,"modified":date.format("%Y-%m-%d %H:%M:%S").to_string()
+            }));
+        }
+    }
+    tx.commit()?;
+    Ok(json!({"total":total,"offset":offset,"rows":rows}))
+}
+
 pub fn locate(db: &Connection, id: i64) -> Result<PathBuf> {
     writable(db)?;
     let (base, kind, parent, title, size, time): (String, String, String, String, u64, i64) = db
@@ -636,6 +717,39 @@ pub fn locate(db: &Connection, id: i64) -> Result<PathBuf> {
         "原件元数据已变更，请刷新目录索引"
     );
     Ok(trusted)
+}
+
+pub fn can_excerpt(name: &str, size: u64) -> bool {
+    super::scanner::media_type(Path::new(name)) == "text/plain"
+        && size <= super::scanner::CONTENT_LIMIT
+}
+
+pub fn excerpt(db: &Connection, id: i64) -> Result<String> {
+    use std::io::Read;
+    let (name, size, stamp): (String, u64, i64) = db.query_row(
+        "SELECT title,size,modified_ns FROM inventory_items WHERE id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    ensure!(can_excerpt(&name, size), "只支持 1 MiB 内的 UTF-8 文本");
+    let dir = locate(db, id)?;
+    let _guard = platform::guard_directory(&dir)?;
+    let path = dir.join(name);
+    let file = super::checked_file(&path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.len() == size && modified(&meta)? == stamp,
+        "文件已变化"
+    );
+    let mut body = Vec::new();
+    file.take(size + 1).read_to_end(&mut body)?;
+    ensure!(
+        body.len() as u64 == size && !body.contains(&0) && !super::sensitive(&body),
+        "文本不可用"
+    );
+    ensure!(locate(db, id)? == dir, "原件已变化");
+    let text = std::str::from_utf8(&body).context("文件不是 UTF-8")?;
+    Ok(text.chars().take(2048).collect())
 }
 
 pub fn forget(db: &Connection, id: i64) -> Result<()> {

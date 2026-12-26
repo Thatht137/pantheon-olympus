@@ -29,7 +29,6 @@ pub(super) const OCR: &str = "📑";
 pub(super) const COMPASS: &str = "🧭";
 
 // 与 fluent.bmp 中的图标顺序一致。
-#[cfg(any(windows, test))]
 pub(super) const ALL: [&str; 28] = [
     HOME, FOLDER, MICROSCOPE, BOOKS, TEMPLE, BRAIN, CLOCK, CABINET, GEAR, PAGE, TROPHY, SCROLL,
     CASE, NOTE, MEDAL, FLASK, BULB, TELESCOPE, DIVIDERS, PICTURE, LINK, MONITOR, BRANCH, LAPTOP,

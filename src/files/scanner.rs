@@ -1,7 +1,7 @@
 use super::*;
 use std::io::{self, Read};
 
-const CONTENT_LIMIT: u64 = 1024 * 1024;
+pub(super) const CONTENT_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Default)]
 struct Totals {
@@ -168,7 +168,7 @@ pub fn remove_root(db: &Connection, root_id: &str) -> Result<Value> {
     )
 }
 
-fn media_type(path: &Path) -> &'static str {
+pub(super) fn media_type(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(OsStr::to_str)

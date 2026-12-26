@@ -14,6 +14,47 @@ fn refresh(db: &Connection, path: &Path) -> Result<Value> {
 }
 
 #[test]
+fn references_survive_refresh_but_never_follow_a_replacement() -> Result<()> {
+    let (_temp, db, root) = fixture()?;
+    let path = root.join("星河笔记.md");
+    fs::write(&path, "synthetic")?;
+    fs::write(root.join("未收录.md"), "fixture")?;
+    refresh(&db, &root)?;
+    let source: i64 = db.query_row("SELECT id FROM inventory_sources", [], |r| r.get(0))?;
+    db.execute_batch(
+        "INSERT INTO records(id,kind,title) VALUES('s','note','手记'),('t','note','抄本');",
+    )?;
+    let id = list(&db, "星河", 0, 2)?["rows"][0]["id"].as_i64().unwrap();
+    link(&db, "s", id)?;
+    link(&db, "t", id)?;
+    assert_eq!(collection(&db, "", "", 0, 2)?["total"], 1);
+    assert_eq!(collection(&db, "s", "未收录", 0, 2)?["total"], 0);
+    let reference = collection(&db, "s", "个人素材/星河", 0, 2)?["rows"][0]["reference"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(locate(&db, linked_item(&db, reference)?)?, root);
+    assert_eq!(
+        crate::catalog::search(&db, "星河")?
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    refresh(&db, &root)?;
+    let next = linked_item(&db, reference)?;
+    assert_ne!(id, next);
+    assert_eq!(locate(&db, next)?, root);
+    fs::write(&path, "updated material")?;
+    assert!(locate(&db, next).is_err());
+    refresh(&db, &root)?;
+    assert!(linked_item(&db, reference).is_err());
+    forget(&db, source)?;
+    assert_eq!(collection(&db, "", "", 0, 2)?["total"], 0);
+    assert!(path.exists());
+    Ok(())
+}
+
+#[test]
 fn only_metadata_is_indexed_and_located() -> Result<()> {
     let (_temp, db, root) = fixture()?;
     let sub = root.join("年鉴");

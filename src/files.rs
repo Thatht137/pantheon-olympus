@@ -253,6 +253,25 @@ fn find_path(
     original: bool,
     selected: Option<&str>,
 ) -> Result<(PathBuf, Value)> {
+    if !original && !crate::db::is_demo(db) {
+        let project = db
+            .query_row(
+                "SELECT p.path FROM project_paths p JOIN records a ON a.id=p.record_id
+             WHERE p.record_id=?1 AND a.kind='project' AND (?2 IS NULL OR p.path=?2)
+             AND NOT EXISTS(SELECT 1 FROM roots r WHERE r.path=p.path)
+             AND (?2 IS NOT NULL OR NOT EXISTS(SELECT 1 FROM record_files WHERE record_id=?1))
+             ORDER BY p.path LIMIT 1",
+                params![id, selected],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(dir) = project {
+            let path = Path::new(&dir);
+            ensure!(path.is_absolute(), "项目路径无效");
+            let folder = inventory::project_folder(db, path)?;
+            return Ok((folder, json!({"path":dir,"original":false})));
+        }
+    }
     let (stored, base, hash) = db
         .query_row(
             "SELECT l.path,r.path,f.content_hash FROM record_files a JOIN locations l ON a.file_id=l.file_id

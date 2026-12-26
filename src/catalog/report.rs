@@ -640,7 +640,8 @@ fn manifest(db: &Connection, q: &str, demo: bool) -> Result<Vec<Value>> {
          (SELECT group_concat(DISTINCT date_value) FROM events e WHERE e.record_id=r.id) AS dates,
          (SELECT count(*) FROM evidence e WHERE e.record_id=r.id AND review_state='verified') AS verified,
          (SELECT count(*) FROM evidence e WHERE e.record_id=r.id AND review_state<>'verified') AS pending,
-         (SELECT count(*) FROM record_files rf WHERE rf.record_id=r.id) AS attachments
+         (SELECT count(*) FROM record_files rf WHERE rf.record_id=r.id)
+           +(SELECT count(*) FROM inventory_refs a WHERE a.record_id=r.id) AS attachments
        FROM records r WHERE {predicate} ORDER BY r.kind,r.title,r.id");
     let mut output = rows(db, &sql, params_from_iter(args))?;
     let mut index = HashMap::new();
@@ -668,6 +669,12 @@ fn manifest(db: &Connection, q: &str, demo: bool) -> Result<Vec<Value>> {
                     | "file"
                     | "paper"
                     | "achievement"
+                    | "study"
+                    | "book"
+                    | "reading"
+                    | "plan"
+                    | "map"
+                    | "exhibit"
             )
         ) {
             item["kind"] = "other".into();

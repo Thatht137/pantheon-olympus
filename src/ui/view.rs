@@ -2,7 +2,7 @@ use super::{
     action::{Input, Menu, Overlay, Sheet},
     icons,
     paint::{fit, head, offset, safe, skip, Look},
-    work::{array, field, App, Focus, Lens, Section, SECTIONS},
+    work::{array, field, App, Focus, Lens, Section},
 };
 use ratatui::{
     layout::Rect,
@@ -84,6 +84,12 @@ pub(super) fn label(l: Look, key: &str) -> &str {
         "idea" => "灵感",
         "award" => "奖项",
         "paper" => "论文",
+        "study" => "专题",
+        "reading" => "文献",
+        "book" => "图书",
+        "map" => "导图",
+        "exhibit" => "展品",
+        "plan" => "预留",
         "experience" => "经历",
         "note" => "笔记",
         "achievement" => "成果",
@@ -100,6 +106,7 @@ pub(super) fn label(l: Look, key: &str) -> &str {
         "pending" => "待核实",
         "stale" => "待复核",
         "manual" => "手录",
+        "filename" => "文件名",
         "model" => "推断",
         "ocr" => "OCR",
         "pdf" => "PDF",
@@ -126,6 +133,12 @@ pub(super) fn kind_icon(kind: &str) -> &'static str {
         "project" => icons::FOLDER,
         "award" => icons::TROPHY,
         "paper" => icons::SCROLL,
+        "study" => icons::MICROSCOPE,
+        "reading" => icons::OCR,
+        "book" => icons::BOOKS,
+        "map" => icons::BRAIN,
+        "exhibit" => icons::PICTURE,
+        "plan" => icons::COMPASS,
         "experience" => icons::CASE,
         "note" => icons::NOTE,
         "achievement" => icons::MEDAL,
@@ -248,23 +261,30 @@ impl App<'_> {
                     ("F2", l.t("视图", "Views")),
                     ("F4", l.t("工具", "Tools")),
                 ]);
+                if self.record["originals"].as_u64().unwrap_or(0) > 0 {
+                    hints.insert(2, ("f", l.t("原件", "Originals")));
+                }
                 if area.width >= 92 {
                     hints.push(("i", l.t("提问", "Ask")));
                 }
-                if !self.demo() && area.width >= 108 {
-                    hints.extend([
-                        ("n", l.t("新建", "New")),
-                        ("r", l.t("登记", "Register")),
-                        ("s", l.t("扫描", "Scan")),
-                    ]);
+                if !self.demo() && area.width >= 92 {
+                    if !array(&self.record, "paths").is_empty() {
+                        hints.push(("o", l.t("定位", "Locate")));
+                    } else {
+                        hints.push(("g", l.t("交接", "MCP")));
+                    }
                 }
             }
             Focus::Detail => {
                 hints.push(("↑↓", l.t("滚动", "Scroll")));
+                if self.record["originals"].as_u64().unwrap_or(0) > 0 {
+                    hints.push(("f", l.t("原件", "Originals")));
+                }
                 let files = array(&self.record, "files");
                 let roots = array(&self.record, "roots");
                 if files.iter().any(|r| r["state"] == "available")
                     || roots.iter().any(|r| r["state"] != "offline")
+                    || !array(&self.record, "paths").is_empty()
                 {
                     hints.push(("o", l.t("定位", "Locate")));
                 }
@@ -285,7 +305,10 @@ impl App<'_> {
                 if !array(&self.record, "neighbors").is_empty() {
                     hints.push(("l", l.t("关联", "Links")));
                 }
-                if !files.is_empty() || !roots.is_empty() {
+                if !files.is_empty()
+                    || !roots.is_empty()
+                    || !array(&self.record, "paths").is_empty()
+                {
                     hints.push(("p", l.t("路径", "Paths")));
                 }
             }
@@ -313,14 +336,17 @@ impl App<'_> {
             self.focus == Focus::Nav,
         );
         let n = usize::from(inner.height);
-        let start = offset(self.nav, SECTIONS.len(), n);
-        let spaced = n >= 13;
-        for (row, s) in SECTIONS.iter().skip(start).take(n).enumerate() {
+        let start = offset(self.nav, self.sections.len(), n);
+        let spaced = n >= self.sections.len() + 2;
+        for (row, s) in self.sections.iter().skip(start).take(n).enumerate() {
             let i = start + row;
             let cursor = i == self.nav && self.focus == Focus::Nav;
             let active = self.section == *s;
             let y = if spaced {
-                row + 1 + usize::from(i >= 3) + usize::from(i >= 7)
+                let extra = usize::from(self.featured.is_some());
+                row + usize::from(n > self.sections.len() + 2)
+                    + usize::from(i >= 3 + extra)
+                    + usize::from(i >= 7 + extra)
             } else {
                 row
             };
@@ -342,7 +368,7 @@ impl App<'_> {
             let label = Line::from(vec![
                 Span::styled(format!(" {marker} "), style),
                 Span::styled(s.icon(), icon),
-                Span::styled(format!(" {}", s.label(l)), style),
+                Span::styled(format!(" {}", self.section_name(*s)), style),
             ]);
             f.render_widget(
                 Paragraph::new(label).style(style),
@@ -434,7 +460,18 @@ impl App<'_> {
             return;
         }
         let focused = self.focus == Focus::Results;
-        let title = format!("2  {}", self.lens.label(l));
+        let shelf = self.shelf();
+        let featured = shelf && self.section == Section::Highlights;
+        let total_column =
+            shelf && !matches!(self.section, Section::Highlights | Section::Projects);
+        let title = format!(
+            "2  {}",
+            if shelf {
+                self.section_name(self.section)
+            } else {
+                self.lens.label(l)
+            }
+        );
         let inner = l.box_in(f, area, &title, focused);
         let total = self.rows.len();
         let mut list = inner;
@@ -473,6 +510,8 @@ impl App<'_> {
             0
         } else {
             match self.lens {
+                _ if featured => 12,
+                _ if total_column => 8,
                 Lens::Tree => (width / 3)
                     .min(30)
                     .min(width.saturating_sub(left + prefix + 19)),
@@ -508,6 +547,8 @@ impl App<'_> {
                 );
             };
         let (first, last) = match self.lens {
+            _ if featured => (l.t("编号", "Code"), l.t("领域", "Field")),
+            _ if total_column => (l.t("类型", "Type"), l.t("原件", "Files")),
             Lens::Tree => (l.t("类型", "Type"), l.t("路径", "Path")),
             Lens::Museum => (l.t("类型", "Type"), l.t("主题", "Theme")),
             Lens::Timeline => (l.t("日期", "Date"), l.t("事件", "Event")),
@@ -516,6 +557,7 @@ impl App<'_> {
         let top = usize::from(list.height >= 4);
         if top > 0 {
             let icon = match self.lens {
+                _ if shelf => self.section.icon(),
                 Lens::Tree => icons::DIVIDERS,
                 Lens::Museum => icons::PICTURE,
                 Lens::Timeline => icons::CLOCK,
@@ -536,6 +578,15 @@ impl App<'_> {
             let n = start + i;
             let selected = n == self.pos;
             let (first, extra) = match self.lens {
+                _ if featured => (field(r, "mark"), field(r, "caption").to_owned()),
+                _ if total_column => (
+                    show_field(l, r, "kind"),
+                    r["originals"]
+                        .as_u64()
+                        .filter(|n| *n > 0)
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                ),
                 Lens::Tree => (
                     show_field(l, r, "kind"),
                     tail(field(r, "path"), right.saturating_sub(1) as u16),
@@ -561,9 +612,17 @@ impl App<'_> {
                 Lens::Graph if n > 0 => "├─ ",
                 _ => "",
             };
-            let name = format!("{branch}{}", self.title(r));
+            let name = match r["source_title"].as_str() {
+                Some(original) => original.to_owned(),
+                None => format!("{branch}{}", self.title(r)),
+            };
             let cursor = if selected { "▸" } else { " " };
-            let marker = format!(" {cursor} {} ", kind_icon(field(r, "kind")));
+            let icon = icons::ALL
+                .iter()
+                .copied()
+                .find(|i| *i == field(r, "symbol"))
+                .unwrap_or_else(|| kind_icon(field(r, "kind")));
+            let marker = format!(" {cursor} {icon} ");
             let styles = if selected && focused {
                 [l.cursor(), l.selected(), l.selected()]
             } else if selected {
@@ -596,6 +655,13 @@ impl App<'_> {
             }
         };
         add(&self.title(r), l.gold());
+        if let Some(selected) = self
+            .rows
+            .get(self.pos)
+            .and_then(|row| row["source_title"].as_str())
+        {
+            add(selected, l.ice());
+        }
         let designation = r["number"]
             .as_i64()
             .map(|n| format!("Project {n:02}"))
@@ -613,21 +679,26 @@ impl App<'_> {
             .filter_map(Value::as_str)
             .map(|s| format!("#{s}"))
             .collect::<Vec<_>>();
-        if !tags.is_empty() {
+        if !tags.is_empty()
+            && self
+                .featured
+                .as_ref()
+                .is_none_or(|(id, _, _)| id != self.id())
+        {
             add(&tags.join("  "), l.ice());
         }
         let aliases = array(r, "aliases")
             .iter()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>();
-        if !aliases.is_empty() {
+        if !aliases.is_empty() && !self.shelf() {
             add(
                 &format!("{}  {}", l.t("别名", "Aliases"), aliases.join("  ")),
                 l.soft(),
             );
         }
-        if !matches!(field(r, "kind"), "file" | "award")
-            || matches!(field(r, "status"), "paused" | "archived")
+        if matches!(field(r, "status"), "paused" | "archived")
+            || (!self.shelf() && !matches!(field(r, "kind"), "file" | "award" | "plan"))
         {
             add(
                 show_field(l, r, "status"),
@@ -643,6 +714,19 @@ impl App<'_> {
             let count = usize::from(inner.width).saturating_sub(name.width() + 4);
             format!("{name}  {}", "─".repeat(count))
         };
+        if let Some(count) = r["originals"].as_u64().filter(|n| *n > 0) {
+            add("", l.panel());
+            add(
+                &section(&format!("{}  {count}", l.t("原件", "Originals"))),
+                l.ice(),
+            );
+            for sample in array(r, "samples") {
+                add(
+                    &fit(field(sample, "title"), inner.width.saturating_sub(2)),
+                    l.panel(),
+                );
+            }
+        }
         let shared = evidence.len() > 1
             && evidence.iter().all(|e| {
                 e["review_state"] == "verified"
@@ -720,7 +804,8 @@ impl App<'_> {
                 l.panel(),
             );
         }
-        if !files.is_empty() || !roots.is_empty() {
+        let paths = array(r, "paths");
+        if !files.is_empty() || !roots.is_empty() || !paths.is_empty() {
             add("", l.panel());
             add(&section(l.t("来源", "Sources")), l.ice());
         }
@@ -759,6 +844,15 @@ impl App<'_> {
                 );
             }
         }
+        for path in paths
+            .iter()
+            .filter(|p| !roots.iter().any(|v| v["path"] == p["path"]))
+        {
+            add(
+                &tail(field(path, "path"), inner.width.saturating_sub(2)),
+                l.soft(),
+            );
+        }
         for root in roots {
             add(field(root, "path"), l.panel());
             if matches!(field(root, "state"), "offline" | "denied" | "partial") {
@@ -780,7 +874,13 @@ impl App<'_> {
             );
         }
         let gap = match self.lens {
-            Lens::Tree if files.is_empty() && roots.is_empty() => {
+            Lens::Tree
+                if files.is_empty()
+                    && roots.is_empty()
+                    && paths.is_empty()
+                    && r["originals"] == 0
+                    && !self.shelf() =>
+            {
                 Some(l.t("未关联文件", "No linked file"))
             }
             Lens::Graph if neighbors.is_empty() => Some(l.t("无已确认关联", "No confirmed links")),
@@ -866,13 +966,11 @@ impl App<'_> {
     }
 
     fn render_sheet(f: &mut Frame, area: Rect, l: Look, s: &mut Sheet) {
-        let inner = l.popup(f, area, &s.title, 88, 24);
-        let lines: Vec<_> = s
-            .lines
-            .iter()
-            .flat_map(|text| wrap(text, inner.width))
-            .collect();
+        let width = area.width.min(88).saturating_sub(4);
+        let lines: Vec<_> = s.lines.iter().flat_map(|text| wrap(text, width)).collect();
         let footer = if s.confirm.is_some() { 2 } else { 1 };
+        let height = (lines.len().min(20) as u16 + footer + 3).clamp(7, 24);
+        let inner = l.popup(f, area, &s.title, 88, height);
         let n = inner.height.saturating_sub(footer);
         let max = lines
             .len()

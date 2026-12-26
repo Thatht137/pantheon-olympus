@@ -11,6 +11,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/002_files.sql"),
     include_str!("../migrations/003_extensions.sql"),
     include_str!("../migrations/004_inventory.sql"),
+    include_str!("../migrations/005_collections.sql"),
 ];
 const APP: i64 = 0x4f4c5950;
 const FILE: &str = "olympus.sqlite";
@@ -390,6 +391,7 @@ pub fn restore(name: &str, source: &Path) -> Result<()> {
             [],
         )?;
         db.execute("DELETE FROM settings WHERE key!='mode'", [])?;
+        db.execute("DELETE FROM handoffs", [])?;
         db.pragma_update(None, "journal_mode", "DELETE")?;
         doctor(&db)?;
     }
