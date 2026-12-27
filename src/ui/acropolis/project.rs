@@ -1,11 +1,49 @@
 use super::{layout::*, *};
 
-pub(super) const BUTTONS: usize = 5;
+pub(super) const BUTTONS: usize = 8;
+
+#[derive(Default)]
+pub(super) struct Groups {
+    pub(super) closed: [bool; 5],
+    pub(super) counts: [usize; 5],
+}
+
+pub(super) fn name(l: Look, k: usize) -> &'static str {
+    l.t(
+        ["置顶", "进行中", "暂停", "完成", "归档"][k],
+        ["Pinned", "Active", "Paused", "Done", "Archive"][k],
+    )
+}
+fn bucket(p: &Value) -> usize {
+    if p["pinned"] == 1 {
+        0
+    } else {
+        match field(p, "status") {
+            "paused" => 2,
+            "completed" => 3,
+            "archived" => 4,
+            _ => 1,
+        }
+    }
+}
+
+impl View {
+    pub(super) fn filter_projects(&mut self) {
+        self.groups.counts = [0; 5];
+        self.rows.sort_by_key(bucket);
+        self.rows.retain(|p| {
+            let k = bucket(p);
+            self.groups.counts[k] += 1;
+            !self.groups.closed[k]
+        });
+    }
+}
 
 impl Deck<'_> {
     pub(super) fn load_docs(&mut self) -> Result<()> {
         let last = self.doc().map(|r| field(r, "path").to_owned());
         self.view.docs = ws::docs(self.old.db, self.id())?;
+        self.view.detail = catalog::neighbors(self.old.db, self.id())?;
         let path = last
             .as_deref()
             .unwrap_or_else(|| field(self.current(), "anchor"));
@@ -31,42 +69,56 @@ impl Deck<'_> {
                 l.t("1 项目", "1 Projects"),
                 self.view.zone == Zone::Nav,
             );
-            let start = offset(self.view.pos, self.view.rows.len(), r.height as usize);
-            for (y, index) in (start..self.view.rows.len())
+            let mut start = 0;
+            let mut active = 0;
+            let mut bands = vec![];
+            for (k, &count) in self.view.groups.counts.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                bands.push((None, k));
+                if self.view.groups.closed[k] {
+                    continue;
+                }
+                for index in start..start + count {
+                    if index == self.view.pos {
+                        active = bands.len();
+                    }
+                    bands.push((Some(index), k));
+                }
+                start += count;
+            }
+            let top = offset(active, bands.len(), r.height as usize);
+            for (y, (entry, k)) in bands
+                .into_iter()
+                .skip(top)
                 .take(r.height as usize)
                 .enumerate()
             {
-                let p = &self.view.rows[index];
-                let style = if index == self.view.pos {
-                    l.selected()
-                } else if p["status"] == "archived" {
-                    l.soft()
+                let y = y as u16;
+                let area = part(r, 0, y, r.width, 1);
+                if let Some(i) = entry {
+                    let p = &self.view.rows[i];
+                    let style = if i == self.view.pos {
+                        l.selected()
+                    } else if k == 4 {
+                        l.soft()
+                    } else {
+                        l.panel()
+                    };
+                    line(f, r, y, style);
+                    cell(f, r, 2, y, r.width, field(p, "title"), style);
+                    self.hit(area, Hit::Select(Zone::Nav, i));
                 } else {
-                    l.panel()
-                };
-                let marker = if p["pinned"] == 1 {
-                    "★"
-                } else if p["status"] == "paused" {
-                    "Ⅱ"
-                } else if p["status"] == "archived" {
-                    "□"
-                } else {
-                    " "
-                };
-                line(f, r, y as u16, style);
-                cell(
-                    f,
-                    r,
-                    0,
-                    y as u16,
-                    r.width,
-                    &format!("{marker} {}", field(p, "title")),
-                    style,
-                );
-                self.hit(
-                    part(r, 0, y as u16, r.width, 1),
-                    Hit::Select(Zone::Nav, index),
-                );
+                    let glyph = if self.view.groups.closed[k] {
+                        "▸"
+                    } else {
+                        "▾"
+                    };
+                    let text = format!("{glyph} {}  {}", name(l, k), self.view.groups.counts[k]);
+                    cell(f, r, 0, y, r.width, &text, l.ice());
+                    self.hit(area, Hit::Act(Action::Fold(k)));
+                }
             }
         }
         if !g.main.is_empty() {
@@ -79,6 +131,19 @@ impl Deck<'_> {
                 self.view.zone == Zone::Main,
             );
             if row.is_null() {
+                if self.view.groups.counts.iter().any(|&n| n > 0) {
+                    cell(
+                        f,
+                        r,
+                        1,
+                        1,
+                        r.width,
+                        l.t("展开项目", "Expand projects"),
+                        l.gold(),
+                    );
+                    self.hit(r, Hit::Act(Action::Fold(5)));
+                    return;
+                }
                 cell(
                     f,
                     r,
@@ -107,8 +172,11 @@ impl Deck<'_> {
             let top = if r.height >= 9 { 4 } else { 2 };
             let actions = [
                 l.t("继续工作", "Continue"),
+                l.t("在编辑器打开", "Open editor"),
+                l.t("终端", "Terminal"),
                 l.t("打开目录", "Open folder"),
                 l.t("查看文件", "Files"),
+                l.t("本机任务", "Tasks"),
                 l.t("记录停点", "Next step"),
                 l.t("项目设置", "Project actions"),
             ];
@@ -129,8 +197,11 @@ impl Deck<'_> {
                     (
                         [
                             icons::COMPASS,
+                            icons::SCROLL,
+                            icons::LAPTOP,
                             icons::FOLDER,
                             icons::DIVIDERS,
+                            icons::MONITOR,
                             icons::NOTE,
                             icons::GEAR,
                         ][index],
@@ -170,6 +241,21 @@ impl Deck<'_> {
             if !field(row, "next_step").is_empty() && g.main.is_empty() {
                 lines.push(field(row, "next_step").into());
             }
+            let task = self.control.state(self.id(), l);
+            if !task.is_empty() {
+                lines.push(task);
+                if let Some(run) = self.control.runner.project(self.id()) {
+                    let tail = run
+                        .tail
+                        .lines()
+                        .rev()
+                        .take(3)
+                        .map(|s| s.1.clone())
+                        .collect::<Vec<_>>();
+                    lines.extend(tail.into_iter().rev());
+                }
+                lines.push(String::new());
+            }
             if !repo.is_null() {
                 lines.push(String::new());
                 lines.extend(
@@ -180,8 +266,42 @@ impl Deck<'_> {
             } else if !field(row, "path").is_empty() {
                 lines.push(l.t("本地目录", "Local folder").into());
             }
-            for e in self.events.iter().filter(|e| e["id"] == row["id"]).take(4) {
-                lines.push(format!("{}  {}", field(e, "source"), field(e, "title")));
+            if let Some(links) = self.view.detail.as_array().filter(|v| !v.is_empty()) {
+                lines.push(String::new());
+                for link in links.iter().take(6) {
+                    let dir = if link["direction"] == "out" {
+                        "→"
+                    } else {
+                        "←"
+                    };
+                    lines.push(format!(
+                        "{dir} {}    {}",
+                        field(link, "relation"),
+                        field(link, "title")
+                    ));
+                }
+            }
+            if row["touched"].is_number() {
+                lines.push(format!(
+                    "{}    {}",
+                    l.t("最近工作", "Last work"),
+                    elapsed(&row["touched"], l)
+                ));
+            }
+            for e in self
+                .events
+                .iter()
+                .filter(|e| {
+                    e["id"] == row["id"]
+                        && field(e, "anchor") != field(row, "anchor")
+                        && e["source"] == "OPEN"
+                })
+                .take(3)
+            {
+                let file = std::path::Path::new(field(e, "anchor"));
+                if let Some(value) = file.file_name() {
+                    lines.push(value.to_string_lossy().into_owned());
+                }
             }
             self.lines(f, side, &lines);
             self.hit(side, Hit::Select(Zone::Side, 0));

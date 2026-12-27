@@ -10,6 +10,7 @@ mod memory;
 mod model;
 mod monitor;
 mod prometheus;
+mod tasks;
 mod ui;
 mod workspace;
 

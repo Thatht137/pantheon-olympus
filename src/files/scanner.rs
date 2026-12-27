@@ -15,6 +15,7 @@ struct Walker<'a> {
     cancel: &'a AtomicBool,
     private: Option<PathBuf>,
     stats: Totals,
+    boundaries: Vec<PathBuf>,
 }
 
 impl Walker<'_> {
@@ -52,7 +53,11 @@ impl Walker<'_> {
             if platform::is_link(&meta) {
                 self.stats.excluded += 1;
             } else if meta.is_dir() {
-                self.walk(&path, visit)?;
+                if self.boundaries.iter().any(|p| in_scope(&path, p)) {
+                    self.stats.excluded += 1;
+                } else {
+                    self.walk(&path, visit)?;
+                }
             } else if meta.is_file() {
                 self.stats.files += 1;
                 self.stats.bytes = self.stats.bytes.saturating_add(meta.len());
@@ -63,6 +68,19 @@ impl Walker<'_> {
     }
 }
 
+fn boundaries(db: &Connection, dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut stmt=db.prepare("SELECT path FROM roots UNION SELECT b.path FROM root_boundaries b JOIN roots r ON b.parent=r.id WHERE r.path=?")?;
+    let rows = stmt.query_map([text(dir)?], |r| r.get::<_, String>(0))?;
+    let mut excluded = Vec::new();
+    for path in rows {
+        let path = PathBuf::from(path?);
+        if in_scope(&path, dir) && !in_scope(dir, &path) {
+            excluded.push(path);
+        }
+    }
+    Ok(excluded)
+}
+
 pub fn preview_root(db: &Connection, path: &Path) -> Result<Value> {
     preview_root_cancel(db, path, &AtomicBool::new(false))
 }
@@ -70,14 +88,32 @@ pub fn preview_root(db: &Connection, path: &Path) -> Result<Value> {
 pub fn preview_root_cancel(db: &Connection, path: &Path, cancel: &AtomicBool) -> Result<Value> {
     let root = validate_root(db, path)?;
     let mut walker = Walker {
+        boundaries: boundaries(db, &root)?,
         cancel,
         private: private_area(db)?,
         stats: Totals::default(),
     };
     walker.walk(&root, &mut |_| Ok(()))?;
     let stats = walker.stats;
-    Ok(json!({"path":root, "files":stats.files,"bytes":stats.bytes,
-        "excluded":stats.excluded,"errors":stats.errors,"cancelled":cancel.load(Ordering::Relaxed)}))
+    let projects=crate::catalog::rows(db,"SELECT p.path,r.title FROM project_paths p JOIN records r ON p.record_id=r.id ORDER BY p.path",[])?;
+    let mut related = vec![];
+    for p in projects {
+        let path = Path::new(p["path"].as_str().unwrap_or(""));
+        let parent = in_scope(&root, path);
+        let child = in_scope(path, &root);
+        if parent || child {
+            let relation = match (parent, child) {
+                (true, true) => "same",
+                (true, _) => "parent",
+                _ => "child",
+            };
+            related.push(json!({"title":p["title"],"path":p["path"],"relation":relation}));
+        }
+    }
+    Ok(
+        json!({"path":root, "projects":related,"name":root.file_name().and_then(|s|s.to_str()), "files":stats.files,"bytes":stats.bytes,
+        "excluded":stats.excluded,"errors":stats.errors,"cancelled":cancel.load(Ordering::Relaxed)}),
+    )
 }
 
 pub fn add_root(db: &Connection, path: &Path, record_id: Option<&str>) -> Result<Value> {
@@ -94,6 +130,7 @@ pub fn add_root(db: &Connection, path: &Path, record_id: Option<&str>) -> Result
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut nested = vec![];
     for (id, stored, linked) in existing {
         let path = Path::new(&stored);
         if in_scope(&root, path) && in_scope(path, &root) {
@@ -112,16 +149,40 @@ pub fn add_root(db: &Connection, path: &Path, record_id: Option<&str>) -> Result
             }
             return Ok(json!({"id":id,"path":stored}));
         }
-        ensure!(
-            !in_scope(&root, path) && !in_scope(path, &root),
-            "目录与已登记的根重叠"
-        );
+        if in_scope(&root, path) || in_scope(path, &root) {
+            ensure!(
+                record_id.is_some() && linked.is_some(),
+                "目录与已登记的根重叠，请按项目登记"
+            );
+            nested.push((id, stored));
+        }
     }
     let id = Uuid::new_v4().to_string();
     tx.execute(
         "INSERT INTO roots(id,path,record_id) VALUES(?1,?2,?3)",
         params![id, text(&root)?, record_id],
     )?;
+    for (old, stored) in nested {
+        let child = in_scope(&root, Path::new(&stored));
+        let (parent, boundary) = if child {
+            (old.as_str(), text(&root)?)
+        } else {
+            (id.as_str(), stored.as_str())
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO root_boundaries(parent,path) VALUES(?,?)",
+            [parent, boundary],
+        )?;
+        if child {
+            let prefix = format!("{}{}", boundary, std::path::MAIN_SEPARATOR);
+            tx.execute(
+                "UPDATE roots SET scan_token='' WHERE id=? AND state='scanning'",
+                [parent],
+            )?;
+            tx.execute("UPDATE locations SET root_id=?1,scan_token='' WHERE root_id=?2 AND substr(path,1,length(?3))=?3",
+                params![id,parent,prefix])?;
+        }
+    }
     if let Some(transaction) = inner {
         transaction.commit()?;
     }
@@ -142,6 +203,8 @@ pub fn remove_root(db: &Connection, root_id: &str) -> Result<Value> {
         )?
         .query_map([root_id], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    tx.execute("DELETE FROM task_trust WHERE task IN (SELECT t.id FROM task_definitions t JOIN roots r ON t.project=r.record_id WHERE r.id=?)",[root_id])?;
+    tx.execute("DELETE FROM project_devices WHERE (project,path) IN (SELECT record_id,path FROM roots WHERE id=?)",[root_id])?;
     tx.execute("DELETE FROM project_paths WHERE (record_id,path) IN (SELECT record_id,path FROM roots WHERE id=?1)", [root_id])?;
     ensure!(
         tx.execute("DELETE FROM roots WHERE id=?1", [root_id])? == 1,
@@ -375,6 +438,7 @@ pub(crate) fn scan_observed(
             continue;
         }
         let mut walker = Walker {
+            boundaries: boundaries(db, &root)?,
             cancel,
             private: private_area(db)?,
             stats: Totals::default(),

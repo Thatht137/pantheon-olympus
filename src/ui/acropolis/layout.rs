@@ -238,7 +238,11 @@ impl Deck<'_> {
                 h,
                 34,
                 0,
-                h.width.saturating_sub(45),
+                if h.width >= 90 {
+                    (h.width / 2).saturating_sub(35)
+                } else {
+                    h.width.saturating_sub(45)
+                },
                 status,
                 l.strip().fg(l.gold().fg.unwrap_or_default()),
             );
@@ -246,7 +250,11 @@ impl Deck<'_> {
             cell(f, h, h.width.saturating_sub(10), 0, 8, &clock, l.strip());
         }
         if h.width >= 90 {
-            let state = if self
+            let jobs = self.control.runner.busy();
+            let summary = format!("{}  {}", l.t("任务", "Tasks"), jobs);
+            let state = if jobs > 0 {
+                summary.as_str()
+            } else if self
                 .old
                 .watch
                 .as_ref()

@@ -7,15 +7,28 @@ impl Deck<'_> {
         let l = self.old.look;
         match a {
             Action::Page(page) => self.navigate(page)?,
+            Action::Fold(n) => {
+                ensure!(self.view.page == Page::Projects, "请选择项目");
+                if n == 5 {
+                    self.view.groups.closed.fill(false);
+                } else {
+                    let flag = &mut self.view.groups.closed[n];
+                    *flag = !*flag;
+                }
+                self.view.side = 0;
+                self.refresh()?;
+            }
             Action::Archive(op) => self.archive_op(op)?,
             Action::Lens(page) if archive::local(page) => self.archive_page(page, Some(&id))?,
             Action::Lens(page) => self.recall_page(page, Some(&id))?,
             Action::Recall(op) => self.recall_op(op)?,
+            Action::Manage(op) => self.manage(op)?,
             Action::Prompt(p) => self.form(p),
             Action::Register => self.old.command(Command::Register)?,
             Action::Note => self.form(Prompt::Note),
             Action::Demo => {
                 ensure!(!self.old.demo(), "当前是演示工作区");
+                ensure!(self.control.runner.busy() == 0, "请先停止本窗口的任务");
                 self.open_demo = true;
             }
             Action::Featured => self.legacy_page(Section::Highlights)?,
@@ -111,7 +124,9 @@ impl Deck<'_> {
                 }
             }
             Action::Quit => {
-                if self.old.busy() || !self.draft.is_empty() {
+                if self.control.runner.busy() > 0 {
+                    self.quit_jobs();
+                } else if self.old.busy() || !self.draft.is_empty() {
                     self.modal = Some(Modal::Confirm {
                         title: l.t("退出", "Quit").into(),
                         lines: vec![l
@@ -127,7 +142,8 @@ impl Deck<'_> {
                     self.close = true;
                 }
             }
-            Action::Close => self.close = true,
+            Action::Close if self.control.runner.busy() == 0 => self.close = true,
+            Action::Close => self.quit_jobs(),
         }
         Ok(())
     }
@@ -160,6 +176,7 @@ impl Deck<'_> {
     }
     pub(super) fn project_page(&mut self, id: &str) -> Result<()> {
         let mut v = View::new(Page::Projects, ws::projects(self.old.db, true)?);
+        v.filter_projects();
         v.keep(id);
         if self.view.page == Page::Projects {
             self.view = v;
@@ -190,7 +207,7 @@ impl Deck<'_> {
             Page::Projects => self.project_page(&current)?,
             Page::Research | Page::Palace | Page::Timeline => self.recall_page(page, None)?,
             Page::Library | Page::Museum | Page::Review => self.archive_page(page, None)?,
-            Page::Monitor => self.old.open_desk(super::super::desk::Page::Processes)?,
+            Page::Monitor => self.monitor_page("")?,
             Page::Search => self.form(Prompt::Query),
             Page::Detail => self.detail(&current)?,
         }
@@ -248,6 +265,9 @@ impl Deck<'_> {
     }
 
     pub(super) fn enter(&mut self) -> Result<()> {
+        if self.view.page == Page::Monitor {
+            return self.monitor_enter();
+        }
         if recall::local(self.view.page) {
             return self.recall_enter();
         }
@@ -301,6 +321,9 @@ impl Deck<'_> {
         }
         if self.view.page == Page::Projects {
             if self.view.rows.is_empty() {
+                if self.view.groups.counts.iter().any(|&n| n > 0) {
+                    return self.direct(Action::Fold(5));
+                }
                 return self.direct(Action::Register);
             }
             let id = self.id().to_owned();
@@ -322,10 +345,13 @@ impl Deck<'_> {
                         Ok(())
                     }
                 }
-                1 => self.folder(),
-                2 => self.direct(Action::Files),
-                3 => self.direct(Action::Prompt(Prompt::Next)),
-                4 => {
+                1 => self.manage(control::Op::Tool("editor")),
+                2 => self.manage(control::Op::Tool("terminal")),
+                3 => self.folder(),
+                4 => self.direct(Action::Files),
+                5 => self.manage(control::Op::Jobs),
+                6 => self.direct(Action::Prompt(Prompt::Next)),
+                7 => {
                     self.project_menu();
                     Ok(())
                 }

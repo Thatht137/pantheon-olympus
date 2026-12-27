@@ -39,7 +39,7 @@ fn guard(db: &Connection, path: &Path) -> Result<Guard> {
     let name = abs.file_name().context("请输入具体文件名")?;
     let dir = trusted_directory(abs.parent().context("文件路径缺少父目录")?)?;
     let path = dir.join(name);
-    let mut stmt = db.prepare("SELECT id,path FROM roots")?;
+    let mut stmt = db.prepare("SELECT id,path FROM roots ORDER BY length(path) DESC")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let root = PathBuf::from(row.get::<_, String>(1)?);
@@ -47,6 +47,10 @@ fn guard(db: &Connection, path: &Path) -> Result<Guard> {
             continue;
         }
         ensure!(validate_root(db, &root)? == root, "根目录已变更");
+        let mut sub = db.prepare("SELECT path FROM root_boundaries WHERE parent=?")?;
+        for item in sub.query_map([row.get::<_, String>(0)?], |r| r.get::<_, String>(0))? {
+            ensure!(!in_scope(&dir, Path::new(&item?)), "子目录未授权");
+        }
         let rel = path.strip_prefix(&root).context("路径越界")?;
         ensure!(
             !rel.components().any(|c| excluded(c.as_os_str())),

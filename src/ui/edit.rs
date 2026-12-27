@@ -492,6 +492,21 @@ impl App<'_> {
         for p in previews.as_array().into_iter().flatten() {
             lines.push(String::new());
             lines.push(field(p, "path").into());
+            if matches!(action, Confirm::Register(_)) {
+                lines.push(format!("{}  {}", l.t("项目", "Project"), field(p, "name")));
+                for other in array(p, "projects") {
+                    let relation = match field(other, "relation") {
+                        "parent" => l.t("上级项目", "Parent"),
+                        "child" => l.t("独立子项目", "Nested project"),
+                        _ => l.t("已登记", "Already registered"),
+                    };
+                    lines.push(format!(
+                        "{relation}  {}    {}",
+                        field(other, "title"),
+                        field(other, "path")
+                    ));
+                }
+            }
             if p["unavailable"] == true {
                 lines.push(
                     l.t(

@@ -142,7 +142,7 @@ impl Sampler {
             let memory_text = p.memory.map(size).unwrap_or_else(|| "—".into());
             let name = label(&p.name);
             json!({
-                "title":name,"name":name,"pid":p.pid,"cpu_percent":usage,"memory_bytes":p.memory,
+                "title":name,"name":name,"pid":p.pid,"started":p.times.map(|t|t.start),"cpu_percent":usage,"memory_bytes":p.memory,
                 "summary":format!("PID {}  {cpu_text}  {memory_text}",p.pid),
                 "detail":[format!("PID {}",p.pid),format!("CPU {cpu_text}"),format!("驻留内存 {memory_text}")]
             })

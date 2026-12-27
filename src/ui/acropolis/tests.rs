@@ -100,13 +100,9 @@ fn home_rects_and_stable_context() {
         }
         for p in PAGES {
             let mut d = dashboard(&db);
-            if p != Page::Monitor {
-                d.navigate(p).unwrap();
-            }
+            d.navigate(p).unwrap();
             let page = render(&mut d, w, h);
-            if p != Page::Monitor {
-                snapshot(&format!("{}-{w}x{h}", p.en()), &page);
-            }
+            snapshot(&format!("{}-{w}x{h}", p.en()), &page);
         }
     }
     for n in 0..6 {
@@ -492,5 +488,144 @@ fn memory_edges_back_and_precision() -> Result<()> {
     assert_eq!(deck.id(), id);
     assert_eq!(deck.view.page, Page::Palace);
     assert_eq!(deck.view.side, 9);
+    Ok(())
+}
+
+#[test]
+fn managed_job_from_project_to_log_and_back() -> Result<()> {
+    use control::Op;
+    for mouse in [false, true] {
+        let (db, _dir, s) = crate::tasks::tests::fixture()?;
+        let p = crate::tasks::review(&db, &s)?;
+        fs::write(p.work.join("gentle"), "test only")?;
+        crate::tasks::save(&db, &p)?;
+        let mut deck = dashboard(&db);
+        press(&mut deck, Key::Enter);
+        assert_eq!(deck.view.page, Page::Projects);
+        if mouse {
+            click_hit(&mut deck, Hit::Select(Zone::Main, 5));
+        } else {
+            for _ in 0..5 {
+                press(&mut deck, Key::Down)
+            }
+            press(&mut deck, Key::Enter);
+        }
+        for _ in 0..2 {
+            press(&mut deck, Key::Enter);
+        }
+        assert_eq!(deck.control.runner.busy(), 0);
+        assert!(matches!(
+            deck.modal,
+            Some(Modal::Confirm { yes: false, .. })
+        ));
+        press(&mut deck, Key::Enter);
+        assert!(crate::tasks::history(&db)?.is_empty());
+        deck.manage(Op::Jobs)?;
+        press(&mut deck, Key::Enter);
+        press(&mut deck, Key::Enter);
+        confirm_choice(&mut deck, mouse);
+        assert_eq!(deck.view.page, Page::Monitor);
+        let start = Instant::now();
+        while !render(&mut deck, 136, 31).contains("OLY-RUN-READY") {
+            assert!(start.elapsed().as_secs() < 10);
+            thread::sleep(Duration::from_millis(100));
+            deck.tick()?;
+        }
+        for (w, h) in SIZES {
+            let text = render(&mut deck, w, h);
+            assert!(text.contains("确定身份"));
+            assert!(!text.contains("only-synthetic"));
+        }
+        assert_eq!(deck.control.runner.busy(), 1);
+        press(&mut deck, Key::Char(' '));
+        press(&mut deck, Key::Char('/'));
+        input(&mut deck, "RUN-READY");
+        let view = render(&mut deck, 136, 31);
+        assert!(view.contains("已暂停"));
+        assert!(view.contains("OLY-RUN-READY"));
+        assert!(!view.contains("[已遮盖]"));
+        press(&mut deck, Key::Esc);
+        press(&mut deck, Key::Esc);
+        assert!(render(&mut deck, 136, 31).contains("确定身份"));
+        press(&mut deck, Key::Esc);
+        assert!(render(&mut deck, 136, 31).contains("确定身份"));
+        press(&mut deck, Key::Char('q'));
+        press(&mut deck, Key::Enter);
+        assert!(!deck.close);
+        assert_eq!(deck.control.runner.busy(), 1);
+        press(&mut deck, Key::Char('q'));
+        confirm_choice(&mut deck, mouse);
+        let until = Instant::now();
+        while !deck.close {
+            assert!(until.elapsed().as_secs() < 9);
+            thread::sleep(Duration::from_millis(90));
+            deck.tick()?;
+        }
+        assert_eq!(crate::tasks::history(&db)?[0]["state"], "stopped");
+        let next = dashboard(&db);
+        assert_eq!(next.control.runner.busy(), 0);
+        assert_eq!(field(next.current(), "status"), "active");
+    }
+    Ok(())
+}
+
+#[test]
+fn stable_process_selection_and_readonly() -> Result<()> {
+    let db = fixture(1);
+    let mut deck = dashboard(&db);
+    deck.navigate(Page::Monitor)?;
+    let a = json!({"pid":17,"started":5,"title":"alpha","cpu_percent":60});
+    let b = json!({"pid":10,"started":1,"title":"beta","cpu_percent":30});
+    let c = json!({"pid":22,"started":8,"title":"gamma","cpu_percent":10});
+    deck.pulse.latest.sample = json!({"rows":[a,b,c]});
+    deck.manage(control::Op::Group(2))?;
+    press(&mut deck, Key::Down);
+    let sel = deck.id().to_string();
+    deck.pulse.latest.sample = json!({"rows":[c,b,a]});
+    deck.monitor_tick()?;
+    assert_eq!(deck.id(), sel);
+    assert_eq!(deck.view.rows[0]["title"], "alpha");
+    assert_eq!(deck.view.pos, 1);
+    assert!(deck.manage(control::Op::Stop).is_err());
+    assert!(deck
+        .monitor_menu()
+        .iter()
+        .all(|item| item.1 != Action::Manage(control::Op::Stop)));
+    let mut new = b.clone();
+    new["started"] = json!(200);
+    deck.pulse.latest.sample = json!({"rows":[c,new,a]});
+    deck.monitor_tick()?;
+    assert_ne!(deck.id(), sel);
+    for (w, h) in SIZES {
+        let text = render(&mut deck, w, h);
+        assert!(text.contains("只读"));
+        snapshot(&format!("processes-{w}x{h}"), &text);
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_projects_use_explicit_status_and_keep_the_anchor() -> Result<()> {
+    let db = fixture(6);
+    ws::configure(&db, "proj0", "pinned", "1")?;
+    let mut deck = dashboard(&db);
+    deck.project_page("proj3")?;
+    deck.manage(control::Op::Status("paused"))?;
+    confirm_choice(&mut deck, false);
+    assert_eq!(deck.id(), "proj3");
+    assert_eq!(deck.view.groups.counts, [1, 4, 1, 0, 0]);
+    click_hit(&mut deck, Hit::Act(Action::Fold(1)));
+    assert_eq!(deck.id(), "proj3");
+    assert_eq!(deck.view.rows.len(), 2);
+    deck.manage(control::Op::Status("archived"))?;
+    confirm_choice(&mut deck, true);
+    assert_eq!(deck.view.groups.counts, [1, 4, 0, 0, 1]);
+    deck.direct(Action::Fold(0))?;
+    deck.direct(Action::Fold(4))?;
+    assert!(deck.view.rows.is_empty());
+    press(&mut deck, Key::Enter);
+    assert_eq!(deck.view.rows.len(), 6);
+    assert!(ws::projects(&db, false)?.iter().all(|p| p["id"] != "proj3"));
+    assert!(crate::tasks::history(&db)?.is_empty());
     Ok(())
 }

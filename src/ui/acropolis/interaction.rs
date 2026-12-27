@@ -114,6 +114,9 @@ impl Deck<'_> {
         self.focus(order[(i + if reverse { order.len() - 1 } else { 1 }) % order.len()])
     }
     fn select(&mut self, zone: Zone, index: usize) -> Result<()> {
+        if self.view.page == Page::Monitor {
+            return self.monitor_select(zone, index);
+        }
         if recall::local(self.view.page) {
             return self.recall_select(zone, index);
         }
@@ -143,6 +146,9 @@ impl Deck<'_> {
         Ok(())
     }
     pub(super) fn move_by(&mut self, zone: Zone, step: isize) -> Result<()> {
+        if self.view.page == Page::Monitor {
+            return self.monitor_step(zone, step);
+        }
         let v = &self.view;
         let (index, count) = match zone {
             Zone::Feed => (v.feed, self.events.len()),
@@ -168,7 +174,11 @@ impl Deck<'_> {
         }
         let point = (e.column, e.row).into();
         if matches!(e.kind, Mouse::ScrollUp | Mouse::ScrollDown) {
-            let g = Grid::new(self.size, self.view.zone, self.view.page == Page::Home);
+            let g = if self.view.page == Page::Monitor {
+                control::grid(self.size, self.view.zone)
+            } else {
+                Grid::new(self.size, self.view.zone, self.view.page == Page::Home)
+            };
             for (r, z) in [
                 (g.main, Zone::Main),
                 (g.detail, Zone::Side),
@@ -296,10 +306,15 @@ impl Deck<'_> {
             if k == Key::Esc && self.old.desk.is_none() && self.old.query.is_empty() {
                 return self.back();
             }
-            self.close = self.old.handle(event)?;
+            if self.old.handle(event)? {
+                return self.direct(Action::Quit);
+            }
             if !self.legacy && self.old.desk.is_none() {
                 self.refresh()?;
             }
+            return Ok(());
+        }
+        if self.monitor_key(k)? {
             return Ok(());
         }
         if self.recall_key(k)? {
@@ -336,7 +351,7 @@ impl Deck<'_> {
             Key::Enter => self.enter()?,
             Key::F(2) => self.viewpoint()?,
             Key::F(3) => self.old.look.next_theme(),
-            Key::F(4) => self.navigate(Page::Monitor)?,
+            Key::F(4) => self.old.open_desk(super::super::desk::Page::Processes)?,
             Key::F(5) => self.old.open_desk(super::super::desk::Page::Files)?,
             Key::F(6) if !self.old.demo() => {
                 self.old.open_recent()?;

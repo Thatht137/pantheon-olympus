@@ -23,6 +23,8 @@
 !/src/ui/acropolis/archive/
 !/src/memory/
 !/src/ui/acropolis/recall/
+!/src/tasks/
+!/src/ui/acropolis/control/
 !/tests/
 
 !/.github/ISSUE_TEMPLATE/bug.md
@@ -61,9 +63,11 @@
 !/migrations/007_workspace.sql
 !/migrations/008_materials.sql
 !/migrations/009_memory.sql
+!/migrations/010_tasks.sql
 !/scripts/acropolis.py
 !/scripts/benchmark.py
 !/scripts/connect.ps1
+!/scripts/managed.py
 !/scripts/package.py
 !/scripts/privacy.py
 !/scripts/snapshot.py
@@ -116,6 +120,10 @@
 !/src/monitor/windows.rs
 !/src/prometheus.rs
 !/src/prometheus/tests.rs
+!/src/tasks.rs
+!/src/tasks/config.rs
+!/src/tasks/log.rs
+!/src/tasks/tests.rs
 !/src/ui.rs
 !/src/ui/acropolis.rs
 !/src/ui/acropolis/actions.rs
@@ -123,6 +131,9 @@
 !/src/ui/acropolis/archive/commands.rs
 !/src/ui/acropolis/archive/screens.rs
 !/src/ui/acropolis/clipboard.rs
+!/src/ui/acropolis/control.rs
+!/src/ui/acropolis/control/editor.rs
+!/src/ui/acropolis/control/screen.rs
 !/src/ui/acropolis/home.rs
 !/src/ui/acropolis/interaction.rs
 !/src/ui/acropolis/layout.rs

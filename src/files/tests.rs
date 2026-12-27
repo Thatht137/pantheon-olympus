@@ -338,3 +338,46 @@ fn nested_paths_and_links() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn projects_own_separate_subtrees() -> Result<()> {
+    for child_first in [true, false] {
+        let db = Connection::open_in_memory()?;
+        crate::db::migrate(&db)?;
+        db.execute("INSERT INTO settings VALUES('mode','local')", [])?;
+        let tmp = tempfile::tempdir()?;
+        let parent = tmp.path().join("parent");
+        let sub = parent.join("复测");
+        fs::create_dir_all(&sub)?;
+        let p = parent.join("a.txt");
+        let c = sub.join("b.txt");
+        fs::write(&p, "parent")?;
+        fs::write(&c, "child")?;
+        let (one, two) = if child_first {
+            (&sub, &parent)
+        } else {
+            (&parent, &sub)
+        };
+        let a = crate::register(&db, one)?;
+        refresh(&db)?;
+        let plan = preview_root(&db, two)?;
+        assert_eq!(plan["projects"][0]["title"], a["title"]);
+        let b = crate::register(&db, two)?;
+        assert_eq!(refresh(&db)?["processed"], 2);
+        assert_eq!(refresh(&db)?["unchanged"], 2);
+        for item in [&a, &b] {
+            let docs = crate::workspace::docs(&db, item["id"].as_str().unwrap())?;
+            assert_eq!(docs.len(), 1);
+            assert!(
+                Path::new(docs[0]["path"].as_str().unwrap()).parent()
+                    == Some(Path::new(item["path"].as_str().unwrap()))
+            );
+        }
+        let child = if child_first { a } else { b };
+        remove_root(&db, child["root_id"].as_str().unwrap())?;
+        assert_eq!(refresh(&db)?["processed"], 1);
+        assert!(preview_move(&db, &p, &sub.join("test.txt")).is_err());
+        assert_eq!(fs::read(&c)?, b"child");
+    }
+    Ok(())
+}

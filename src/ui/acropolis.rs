@@ -1,6 +1,7 @@
 mod actions;
 mod archive;
 mod clipboard;
+mod control;
 mod home;
 mod interaction;
 mod layout;
@@ -109,6 +110,7 @@ enum Prompt {
     Destination,
     LocatePath,
     Recall(recall::Input),
+    Manage(control::Input),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -117,6 +119,7 @@ enum Action {
     Lens(Page),
     Archive(archive::Op),
     Recall(recall::Op),
+    Manage(control::Op),
     Prompt(Prompt),
     Note,
     Register,
@@ -143,6 +146,7 @@ enum Action {
     Close,
     Reset,
     FilterFiles,
+    Fold(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -191,6 +195,8 @@ struct View {
     files_only: bool,
     shelf: archive::Shelf,
     recall: recall::State,
+    control: control::State,
+    groups: project::Groups,
 }
 
 impl View {
@@ -209,6 +215,8 @@ impl View {
             files_only: false,
             shelf: archive::Shelf::default(),
             recall: recall::State::default(),
+            control: control::State::default(),
+            groups: project::Groups::default(),
         }
     }
     fn keep(&mut self, id: &str) {
@@ -246,6 +254,7 @@ struct Deck<'a> {
     events: Vec<Value>,
     stats: [usize; 5],
     pulse: monitor::pulse::Pulse,
+    control: control::Control,
     observer: Option<crate::memory::Background>,
     git: Value,
     git_job: Option<JoinHandle<Result<Value>>>,
@@ -284,6 +293,7 @@ impl<'a> Deck<'a> {
         }
         let mut deck = Self {
             pulse: monitor::pulse::Pulse::start(old.demo()),
+            control: control::Control::open(db)?,
             observer: crate::memory::Background::start(db, old.name)?,
             old,
             view,
@@ -385,7 +395,7 @@ impl<'a> Deck<'a> {
             if self.view.page.number() < PAGES.len() {
                 self.nav = self.view.page.number();
             }
-            if matches!(self.view.page, Page::Home | Page::Projects)
+            if matches!(self.view.page, Page::Home | Page::Projects | Page::Monitor)
                 || archive::local(self.view.page)
                 || recall::local(self.view.page)
             {
@@ -399,6 +409,10 @@ impl<'a> Deck<'a> {
     fn refresh(&mut self) -> Result<()> {
         let db = self.old.db;
         self.stats = ws::stats(db)?;
+        self.control.recent = crate::tasks::history(db)?;
+        if self.view.page == Page::Monitor {
+            self.load_monitor()?;
+        }
         if self.view.zone != Zone::Feed {
             self.events = ws::events(db)?;
         }
@@ -410,6 +424,9 @@ impl<'a> Deck<'a> {
                 self.view
                     .rows
                     .retain(|r| r.to_string().to_lowercase().contains(&q));
+            }
+            if self.view.page == Page::Projects {
+                self.view.filter_projects();
             }
             self.view.keep(&id);
             if self.view.page == Page::Projects {
@@ -433,7 +450,7 @@ impl<'a> Deck<'a> {
         if old || updates {
             self.old.tick()?;
         }
-        let mut changed = old || updates;
+        let mut changed = self.poll_jobs()? || old || updates;
         if let Some(worker) = &mut self.observer {
             if worker.check()? {
                 self.observer = None;
@@ -474,10 +491,15 @@ impl<'a> Deck<'a> {
             }
             changed = true;
         }
-        Ok(self
-            .pulse
-            .poll(!self.legacy && matches!(self.view.page, Page::Home | Page::Monitor))
-            || changed)
+        let fresh = self.pulse.poll(
+            !self.legacy
+                && self.old.desk.is_none()
+                && matches!(self.view.page, Page::Home | Page::Monitor),
+        );
+        if self.view.page == Page::Monitor && self.modal.is_none() && (fresh || (old || updates)) {
+            self.monitor_tick()?;
+        }
+        Ok(fresh || changed)
     }
     fn draw(&mut self, f: &mut Frame) {
         self.hits.clear();
@@ -510,6 +532,7 @@ impl<'a> Deck<'a> {
             Page::Library => self.library(f, grid),
             Page::Museum => self.museum(f, grid),
             Page::Review => self.review(f, grid),
+            Page::Monitor => self.monitor_screen(f),
             _ => self.results(f, grid),
         }
         self.chrome(f, grid);
@@ -531,6 +554,9 @@ pub(super) fn run(old: App<'_>, screen: &mut Screen) -> Result<()> {
                 deck.old.fail(e);
                 redraw = true;
             }
+        }
+        if deck.close {
+            break;
         }
         if redraw {
             screen.draw(|f| deck.draw(f))?;

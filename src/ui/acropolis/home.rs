@@ -80,7 +80,7 @@ fn pct(n: Option<f64>) -> String {
 }
 
 impl Deck<'_> {
-    fn resources(&mut self, f: &mut Frame, g: Grid) {
+    pub(super) fn resources(&mut self, f: &mut Frame, g: Grid) {
         let l = self.old.look;
         let top = &self.pulse.latest;
         let s = &top.sample;
@@ -118,7 +118,9 @@ impl Deck<'_> {
                 &items.join("    "),
                 l.soft(),
             );
-            self.hit(g.summary, Hit::Navigate(Page::Monitor));
+            if self.view.page == Page::Home {
+                self.hit(g.summary, Hit::Navigate(Page::Monitor));
+            }
             return;
         }
         if g.cpu.is_empty() {
@@ -284,8 +286,10 @@ impl Deck<'_> {
         {
             cell(f, io, w + 1, 4, 20, "IDX  …", l.good())
         }
-        for r in [g.cpu, g.memory, g.io] {
-            self.hit(r, Hit::Navigate(Page::Monitor))
+        if self.view.page == Page::Home {
+            for r in [g.cpu, g.memory, g.io] {
+                self.hit(r, Hit::Navigate(Page::Monitor))
+            }
         }
     }
 
@@ -473,6 +477,11 @@ impl Deck<'_> {
                         ),
                         l.soft(),
                     );
+                }
+                let run = self.control.state(field(row, "id"), l);
+                if !run.is_empty() {
+                    let y = if r.height > 10 { 10 } else { 3 };
+                    cell(f, r, 0, y, r.width, &run, l.good());
                 }
                 self.hit(r, Hit::Select(Zone::Side, 0));
             }

@@ -16,7 +16,7 @@ use uuid::Uuid;
 pub mod extract;
 pub mod inventory;
 mod operations;
-mod platform;
+pub(crate) mod platform;
 mod scanner;
 
 pub use operations::{execute, preview_move, preview_undo, recover};
@@ -135,7 +135,7 @@ fn excluded(part: &OsStr) -> bool {
         .any(|s| name.ends_with(s))
 }
 
-fn validate_components(path: &Path) -> Result<()> {
+pub(crate) fn validate_components(path: &Path) -> Result<()> {
     for component in path.components() {
         match component {
             Component::ParentDir => bail!("路径越界，不能使用 .."),
@@ -154,7 +154,7 @@ fn validate_components(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn normalized(path: &Path) -> Result<PathBuf> {
+pub(crate) fn normalized(path: &Path) -> Result<PathBuf> {
     let path = fs::canonicalize(path)?;
     #[cfg(windows)]
     if let Some(s) = text(&path)?.strip_prefix(r"\\?\") {
@@ -163,7 +163,7 @@ fn normalized(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn in_scope(path: &Path, root: &Path) -> bool {
+pub(crate) fn in_scope(path: &Path, root: &Path) -> bool {
     #[cfg(windows)]
     return Path::new(&path.to_string_lossy().to_lowercase())
         .starts_with(root.to_string_lossy().to_lowercase());
@@ -184,7 +184,7 @@ fn private_area(db: &Connection) -> Result<Option<PathBuf>> {
         .transpose()
 }
 
-fn trusted_directory(path: &Path) -> Result<PathBuf> {
+pub(crate) fn trusted_directory(path: &Path) -> Result<PathBuf> {
     validate_components(path)?;
     let abs = std::path::absolute(path)?;
     for parent in abs.ancestors().collect::<Vec<_>>().into_iter().rev() {

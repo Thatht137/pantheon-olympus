@@ -426,18 +426,22 @@ fn list(db: &Connection, stop: &AtomicBool, approved: bool) -> Result<Value> {
         "SELECT p.record_id,r.title,p.path FROM project_paths p
         LEFT JOIN roots a ON a.path=p.path AND a.record_id=p.record_id
         JOIN records r ON p.record_id=r.id WHERE p.is_git=1 AND
+            NOT EXISTS(SELECT 1 FROM project_devices d WHERE d.device=?2 AND d.project=r.id AND d.path!=p.path) AND
             ((?1=0 AND a.id IS NOT NULL) OR (?1=1 AND EXISTS(
                 SELECT 1 FROM project_state s WHERE s.record_id=r.id AND s.git_enabled=1)))
             ORDER BY r.title,p.path",
     )?;
     let repositories = stmt
-        .query_map([approved], |row| {
-            Ok(Repository {
-                project_id: row.get(0)?,
-                title: row.get(1)?,
-                path: PathBuf::from(row.get::<_, String>(2)?),
-            })
-        })?
+        .query_map(
+            rusqlite::params![approved, crate::workspace::device()],
+            |row| {
+                Ok(Repository {
+                    project_id: row.get(0)?,
+                    title: row.get(1)?,
+                    path: PathBuf::from(row.get::<_, String>(2)?),
+                })
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut rows = Vec::new();
     if !repositories.is_empty() {

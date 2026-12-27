@@ -114,7 +114,8 @@ pub fn last(db: &Connection) -> Result<Option<String>> {
 
 pub fn projects(db: &Connection, all: bool) -> Result<Vec<Value>> {
     let mut items=rows(db,"SELECT r.id,r.title,r.kind,r.status,r.summary,r.number,r.version,
-         COALESCE((SELECT p.path FROM project_paths p WHERE p.record_id=r.id ORDER BY p.rowid LIMIT 1),
+         COALESCE((SELECT path FROM project_devices d WHERE d.project=r.id AND d.device=?1),
+           (SELECT p.path FROM project_paths p WHERE p.record_id=r.id ORDER BY p.rowid LIMIT 1),
            (SELECT path FROM roots WHERE record_id=r.id ORDER BY path LIMIT 1),'') AS path,
          coalesce(s.pinned,0) AS pinned,s.goal,s.next_step,s.git_enabled,c.anchor,c.last_action,
          cast(c.touched/1000 AS INTEGER) AS touched,
@@ -196,8 +197,10 @@ pub fn project_folder(db: &Connection, id: &str) -> Result<PathBuf> {
     ensure!(!db::is_demo(db), "演示只读");
     let path: String = db
         .query_row(
-            "SELECT path FROM project_paths WHERE record_id=? ORDER BY rowid LIMIT 1",
-            [id],
+            "SELECT path FROM (SELECT path,0 AS rank,0 AS seq FROM project_devices WHERE project=?1 AND device=?2
+               UNION ALL SELECT path,1,rowid FROM project_paths WHERE record_id=?1
+               UNION ALL SELECT path,2,rowid FROM roots WHERE record_id=?1) ORDER BY rank,seq LIMIT 1",
+            params![id,device()],
             |r| r.get(0),
         )
         .optional()?

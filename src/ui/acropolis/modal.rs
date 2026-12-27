@@ -10,6 +10,7 @@ impl Prompt {
             Self::Goal => l.t("当前目标", "Goal"),
             Self::Keyword => l.t("同义词  词语 = 别名", "Synonym  word = alias"),
             Self::Recall(input) => input.title(l),
+            Self::Manage(i) => i.title(l),
             Self::LocatePath => l.t("核对位置", "Check new location"),
             Self::Destination => l.t("导出到", "Export to"),
             Self::Associate => l.t("关联档案", "Link record"),
@@ -32,7 +33,12 @@ fn filtered(items: &[(String, Action)], query: &str) -> Vec<usize> {
 
 impl Deck<'_> {
     pub(super) fn form(&mut self, prompt: Prompt) {
+        let initial;
         let text = match prompt {
+            Prompt::Manage(input) => {
+                initial = self.task_field(input);
+                &initial
+            }
             Prompt::Recall(input) => input.original(self.current()),
             Prompt::Note => &self.draft,
             Prompt::Query | Prompt::Filter => &self.view.query,
@@ -146,6 +152,22 @@ impl Deck<'_> {
             ),
             _ => (),
         }
+        if self.view.page == Page::Monitor {
+            lines.insert(
+                0,
+                l.t(
+                    "Space  跟随    /  日志查找    y  复制选中行",
+                    "Space  Follow    /  Find in log    y  Copy line",
+                ),
+            );
+            lines.insert(
+                1,
+                l.t(
+                    "z  重排进程    Ctrl+P  任务操作",
+                    "z  Rank processes    Ctrl+P  Task actions",
+                ),
+            );
+        }
         if self.view.page == Page::Search {
             lines.insert(0, l.t("Tab  档案与文件", "Tab  Records / files"));
         }
@@ -208,6 +230,7 @@ impl Deck<'_> {
                 ),
             );
         }
+        entries.extend(self.task_menu(true));
         self.menu(l.t("项目", "Project"), entries);
     }
 
@@ -293,6 +316,20 @@ impl Deck<'_> {
         }
         items.splice(0..0, self.archive_menu());
         items.splice(0..0, self.recall_menu());
+        items.extend(self.task_menu(true));
+        if self.view.page == Page::Projects {
+            for (k, &count) in self.view.groups.counts.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                let verb = if self.view.groups.closed[k] {
+                    l.t("展开", "Expand")
+                } else {
+                    l.t("折叠", "Collapse")
+                };
+                items.push((format!("{verb}  {}", project::name(l, k)), Action::Fold(k)));
+            }
+        }
         self.menu(l.t("命令", "Commands"), items);
     }
 
@@ -344,6 +381,7 @@ impl Deck<'_> {
                 self.old.message = l.t("已保存", "Saved").into();
             }
             Prompt::Recall(input) => self.recall_input(input, text)?,
+            Prompt::Manage(input) => self.task_input(input, text)?,
             Prompt::Associate => self.lookup_target(text)?,
             Prompt::Destination => self.export_destination(text)?,
             Prompt::LocatePath => {
@@ -422,6 +460,11 @@ impl Deck<'_> {
                 source,
             } => match k {
                 Some(Key::Esc) => {
+                    if let Prompt::Manage(i) = *prompt {
+                        if i != control::Input::LogSearch {
+                            return self.manage(control::Op::Edit);
+                        }
+                    }
                     if matches!(
                         *prompt,
                         Prompt::Note | Prompt::Recall(recall::Input::Attempt)
@@ -463,7 +506,10 @@ impl Deck<'_> {
                 let matches = filtered(items, &filter.value);
                 let last = matches.len().saturating_sub(1);
                 match k {
-                    Some(Key::Esc) => return Ok(()),
+                    Some(Key::Esc) => {
+                        self.task_esc(items);
+                        return Ok(());
+                    }
                     Some(Key::Up | Key::BackTab) => *pos = if *pos == 0 { last } else { *pos - 1 },
                     Some(Key::Down | Key::Tab) => *pos = if *pos >= last { 0 } else { *pos + 1 },
                     Some(Key::PageDown) => *pos = (*pos + 10).min(last),
@@ -480,7 +526,7 @@ impl Deck<'_> {
                 }
             }
             Modal::Confirm { action, yes, .. } => match k {
-                Some(Key::Esc) => return Ok(()),
+                Some(Key::Esc) => return self.task_cancel(*action),
                 Some(Key::Up) => self.confirm_scroll = self.confirm_scroll.saturating_sub(1),
                 Some(Key::Down) => self.confirm_scroll = self.confirm_scroll.saturating_add(1),
                 Some(Key::PageUp) => self.confirm_scroll = self.confirm_scroll.saturating_sub(10),
@@ -491,7 +537,7 @@ impl Deck<'_> {
                     if *yes {
                         return self.direct(*action);
                     }
-                    return Ok(());
+                    return self.task_cancel(*action);
                 }
                 Some(Key::Right) => *yes = true,
                 Some(Key::Left) => *yes = false,
