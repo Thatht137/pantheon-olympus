@@ -31,6 +31,8 @@ migrations/003_extensions.sql
 migrations/004_inventory.sql
 migrations/005_collections.sql
 migrations/006_updates.sql
+migrations/007_workspace.sql
+scripts/acropolis.py
 scripts/benchmark.py
 scripts/connect.ps1
 scripts/package.py
@@ -67,11 +69,20 @@ src/model/tests.rs
 src/monitor.rs
 src/monitor/git.rs
 src/monitor/linux.rs
+src/monitor/pulse.rs
 src/monitor/tests.rs
 src/monitor/windows.rs
 src/prometheus.rs
 src/prometheus/tests.rs
 src/ui.rs
+src/ui/acropolis.rs
+src/ui/acropolis/actions.rs
+src/ui/acropolis/home.rs
+src/ui/acropolis/interaction.rs
+src/ui/acropolis/layout.rs
+src/ui/acropolis/modal.rs
+src/ui/acropolis/project.rs
+src/ui/acropolis/tests.rs
 src/ui/action.rs
 src/ui/assist.rs
 src/ui/desk.rs
@@ -86,4 +97,6 @@ src/ui/window.rs
 src/ui/window/draw.rs
 src/ui/window/input.rs
 src/ui/work.rs
+src/workspace.rs
+src/workspace/search.rs
 tests/cli.rs

@@ -212,6 +212,9 @@ impl Drop for App<'_> {
 
 impl<'a> App<'a> {
     pub fn new(db: &'a Connection, name: &'a str, look: Look) -> Result<Self> {
+        Self::prepare(db, name, look, true)
+    }
+    pub fn prepare(db: &'a Connection, name: &'a str, look: Look, eager: bool) -> Result<Self> {
         let mut app = Self {
             db,
             name,
@@ -261,6 +264,9 @@ impl<'a> App<'a> {
             if app.featured.is_some() {
                 app.sections.insert(1, Section::Highlights);
             }
+        }
+        if !eager {
+            return Ok(app);
         }
         app.stats()?;
         app.refresh("")?;

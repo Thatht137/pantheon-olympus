@@ -55,6 +55,8 @@ fn shortcut(vk: u16, shift: bool) -> Option<char> {
         VK_NUMPAD0..=VK_NUMPAD9 => Some((b'0' + (vk - VK_NUMPAD0) as u8) as char),
         VK_OEM_2 => Some(if shift { '?' } else { '/' }),
         VK_DIVIDE => Some('/'),
+        VK_OEM_PERIOD if !shift => Some('.'),
+        VK_SPACE => Some(' '),
         VK_OEM_4 if !shift => Some('['),
         VK_OEM_6 if !shift => Some(']'),
         _ => None,
@@ -108,14 +110,44 @@ impl Window {
             let repeated = m.lParam & (1 << 30) != 0;
             let plain = KeyModifiers::NONE;
             match m.message {
-                REFLOW | WM_TIMER => return Ok(None),
-                WM_MOUSEWHEEL => {
-                    let up = (m.wParam >> 16) as i16 > 0;
-                    return Ok(Some(key(
-                        if up { Key::Up } else { Key::Down },
-                        plain,
-                        false,
-                    )));
+                WM_TIMER => return Ok(None),
+                REFLOW => return Ok(Some(Event::Resize(0, 0))),
+                WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind as Kind};
+                    use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::ScreenToClient};
+                    let mut p = POINT {
+                        x: m.lParam as i16 as i32,
+                        y: (m.lParam >> 16) as i16 as i32,
+                    };
+                    let kind = match m.message {
+                        WM_MOUSEWHEEL => {
+                            if unsafe { ScreenToClient(hwnd, &mut p) } == 0 {
+                                continue;
+                            }
+                            if (m.wParam >> 16) as i16 > 0 {
+                                Kind::ScrollUp
+                            } else {
+                                Kind::ScrollDown
+                            }
+                        }
+                        WM_LBUTTONDOWN => Kind::Down(MouseButton::Left),
+                        _ => Kind::Down(MouseButton::Right),
+                    };
+                    let grid = self.canvas.layout;
+                    let (x, y) = grid.origin(0, 0);
+                    let col = (p.x - x).div_euclid(grid.cw);
+                    let row = (p.y - y).div_euclid(grid.ch);
+                    if (0..i32::from(grid.cols)).contains(&col)
+                        && (0..i32::from(grid.rows)).contains(&row)
+                    {
+                        return Ok(Some(Event::Mouse(MouseEvent {
+                            kind,
+                            column: col as u16,
+                            row: row as u16,
+                            modifiers: plain,
+                        })));
+                    }
+                    continue;
                 }
                 WM_KEYDOWN => {
                     let mut vk = m.wParam as u16;
@@ -134,7 +166,7 @@ impl Window {
                                     VK_ADD | VK_OEM_PLUS => (self.zoom + 1).min(20),
                                     _ => (self.zoom - 1).max(-8),
                                 };
-                                return Ok(None);
+                                return Ok(Some(Event::Resize(0, 0)));
                             }
                             VK_A..=VK_Z => {
                                 let c = (vk as u8 as char).to_ascii_lowercase();

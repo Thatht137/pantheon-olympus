@@ -336,6 +336,23 @@ pub fn open_at(db: &Connection, id: &str, original: bool, selected: Option<&str>
     Ok(result)
 }
 
+pub fn reveal_project(db: &Connection, id: &str) -> Result<()> {
+    let folder = crate::workspace::project_folder(db, id)?;
+    launch(&folder, None)
+}
+
+pub fn open_inventory(db: &Connection, id: i64, original: bool) -> Result<()> {
+    if original {
+        let item = inventory::located_file(db, id)?;
+        let meta = fs::symlink_metadata(&item)?;
+        if can_open(&item, &meta) {
+            ensure!(inventory::located_file(db, id)? == item, "文件已变更");
+            return launch(&item, None);
+        }
+    }
+    locate_inventory(db, id)
+}
+
 pub fn locate_inventory(db: &Connection, id: i64) -> Result<()> {
     let item = inventory::located_file(db, id)?;
     launch(item.parent().context("文件位置无效")?, Some(&item))

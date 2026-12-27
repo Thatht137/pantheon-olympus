@@ -406,6 +406,12 @@ pub fn repositories(db: &Connection) -> Result<Value> {
 }
 
 pub fn repositories_until(db: &Connection, stop: &AtomicBool) -> Result<Value> {
+    list(db, stop, false)
+}
+pub fn approved_repositories(db: &Connection, stop: &AtomicBool) -> Result<Value> {
+    list(db, stop, true)
+}
+fn list(db: &Connection, stop: &AtomicBool, approved: bool) -> Result<Value> {
     ensure!(!stop.load(Ordering::Relaxed), "已取消");
     if crate::db::is_demo(db) {
         return Ok(json!({
@@ -418,11 +424,14 @@ pub fn repositories_until(db: &Connection, stop: &AtomicBool) -> Result<Value> {
     }
     let mut stmt = db.prepare(
         "SELECT p.record_id,r.title,p.path FROM project_paths p
-        JOIN roots a ON a.path=p.path AND a.record_id=p.record_id
-        JOIN records r ON p.record_id=r.id WHERE p.is_git=1 ORDER BY r.title,p.path",
+        LEFT JOIN roots a ON a.path=p.path AND a.record_id=p.record_id
+        JOIN records r ON p.record_id=r.id WHERE p.is_git=1 AND
+            ((?1=0 AND a.id IS NOT NULL) OR (?1=1 AND EXISTS(
+                SELECT 1 FROM project_state s WHERE s.record_id=r.id AND s.git_enabled=1)))
+            ORDER BY r.title,p.path",
     )?;
     let repositories = stmt
-        .query_map([], |row| {
+        .query_map([approved], |row| {
             Ok(Repository {
                 project_id: row.get(0)?,
                 title: row.get(1)?,
@@ -433,7 +442,7 @@ pub fn repositories_until(db: &Connection, stop: &AtomicBool) -> Result<Value> {
     let mut rows = Vec::new();
     if !repositories.is_empty() {
         let roots = db
-            .prepare("SELECT path FROM roots")?
+            .prepare("SELECT path FROM roots UNION SELECT path FROM project_paths")?
             .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let program = executable(&roots);

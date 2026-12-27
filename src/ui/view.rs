@@ -958,11 +958,6 @@ impl App<'_> {
                 if active { l.selected() } else { l.panel() },
             );
         }
-        let count = format!(
-            "{} / {}",
-            if matches.is_empty() { 0 } else { menu.pos + 1 },
-            matches.len()
-        );
         l.bar(
             f,
             inner,
@@ -970,7 +965,6 @@ impl App<'_> {
             &[
                 ("Enter", l.t("选择", "Select")),
                 ("Esc", l.t("返回", "Back")),
-                ("↑↓", &count),
             ],
         );
     }
@@ -1016,8 +1010,6 @@ impl App<'_> {
                 &[
                     ("←→", l.t("选择", "Select")),
                     ("Enter", l.t("提交", "Apply")),
-                    ("Esc", l.t("返回", "Back")),
-                    ("↑↓", &count),
                 ],
             );
         } else if s.locate {
@@ -1025,11 +1017,7 @@ impl App<'_> {
                 f,
                 inner,
                 n,
-                &[
-                    ("o", l.t("定位", "Locate")),
-                    ("Esc", l.t("返回", "Back")),
-                    ("↑↓", &count),
-                ],
+                &[("o", l.t("定位", "Locate")), ("Esc", l.t("返回", "Back"))],
             );
         } else if !s.links.is_empty() {
             l.bar(
@@ -1039,7 +1027,6 @@ impl App<'_> {
                 &[
                     ("l", l.t("引用档案", "Citations")),
                     ("Esc", l.t("返回", "Back")),
-                    ("↑↓", &count),
                 ],
             );
         } else {
@@ -1118,6 +1105,12 @@ impl App<'_> {
                 );
             }
         }
+        self.draw_overlay(f, body, foot, inline);
+    }
+
+    pub(super) fn draw_overlay(&mut self, f: &mut Frame, body: Rect, foot: Rect, inline: bool) {
+        let l = self.look;
+        let bottom = foot.height;
         if !inline && !matches!(self.overlay, Overlay::None) {
             f.buffer_mut().set_style(body, l.shade());
         }
@@ -1165,7 +1158,6 @@ impl App<'_> {
                             },
                         ),
                         ("Esc", l.t("取消", "Cancel")),
-                        ("Ctrl+U", l.t("清空", "Clear")),
                     ],
                 );
             }

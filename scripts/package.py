@@ -56,7 +56,7 @@ def pack(binary, out, target):
         raise SystemExit("documentation missing from manifest")
     binary_name = "Olympus.exe" if target == "windows-x64" else "olympus"
     out.mkdir(parents=True, exist_ok=True)
-    match = re.search(r'(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+)"$', (ROOT / "Cargo.toml").read_text(encoding="utf8"))
+    match = re.search(r'(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?)"$', (ROOT / "Cargo.toml").read_text(encoding="utf8"))
     if not match:
         raise SystemExit("invalid package version")
     version = f"Olympus-{match[1]}-{target}"

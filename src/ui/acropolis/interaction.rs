@@ -1,0 +1,358 @@
+use super::*;
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind as Mouse};
+
+fn shift(n: usize, by: isize, count: usize) -> usize {
+    n.saturating_add_signed(by).min(count.saturating_sub(1))
+}
+
+impl Deck<'_> {
+    pub(super) fn find(&mut self, query: String, files: bool) -> Result<()> {
+        ensure!(
+            !query.trim().is_empty() && query.chars().count() <= 200,
+            "请填写 1 到 200 字"
+        );
+        self.lookup = None;
+        self.generation += 1;
+        if self.old.db.path().is_none_or(str::is_empty) {
+            let rows = ws::find(self.old.db, &query, files)?;
+            return self.show_matches(query, files, rows);
+        }
+        let workspace = self.old.name.to_owned();
+        let key = workspace.clone();
+        let q = query.clone();
+        let interrupt = Arc::new(std::sync::Mutex::new(None));
+        let handle = interrupt.clone();
+        let job = thread::spawn(move || {
+            let conn = db::open(&key, false)?;
+            *handle.lock().unwrap() = Some(conn.get_interrupt_handle());
+            if Arc::strong_count(&handle) == 1 {
+                return Ok(Vec::new());
+            }
+            ws::find(&conn, &q, files)
+        });
+        self.lookup = Some(Lookup {
+            workspace,
+            generation: self.generation,
+            query,
+            files,
+            job: Some(job),
+            interrupt,
+        });
+        self.old.message = self.old.look.t("查找中", "Searching").into();
+        Ok(())
+    }
+    pub(super) fn finish_find(&mut self) -> Result<()> {
+        let Some(mut search) = self.lookup.take() else {
+            return Ok(());
+        };
+        if search.workspace != self.old.name || search.generation != self.generation {
+            return Ok(());
+        }
+        let rows = search
+            .job
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| anyhow::anyhow!("查找中断"))??;
+        self.show_matches(search.query.clone(), search.files, rows)
+    }
+    fn show_matches(&mut self, query: String, files: bool, rows: Vec<Value>) -> Result<()> {
+        let mut view = View::new(Page::Search, rows);
+        view.query = query;
+        view.files_only = files;
+        self.old.message.clear();
+        if self.view.page == Page::Search && self.view.query == view.query {
+            self.view = view;
+        } else {
+            if self.legacy || self.old.desk.is_some() {
+                self.return_adapter = Some(self.stack.len());
+                self.legacy = false;
+                self.parked = self.old.desk.take();
+            }
+            self.switch(view);
+        }
+        self.select_result()
+    }
+    pub(super) fn select_result(&mut self) -> Result<()> {
+        self.view.scroll = 0;
+        self.view.detail = if self.current()["suggestion"] == 1 {
+            catalog::drafts::detail(self.old.db, self.current())?
+        } else if self.view.page == Page::Search
+            && !self.id().is_empty()
+            && !self.id().starts_with("item:")
+        {
+            let mut r = catalog::get_record(self.old.db, self.id())?;
+            for k in ["reason", "snippet", "evidence_hit"] {
+                r[k] = self.current()[k].clone();
+            }
+            r
+        } else {
+            Value::Null
+        };
+        Ok(())
+    }
+    fn focus(&mut self, zone: Zone) -> Result<()> {
+        let v = &mut self.view;
+        if v.zone == Zone::Feed && zone != Zone::Feed {
+            self.events = ws::events(self.old.db)?;
+            v.feed = 0;
+        }
+        v.zone = zone;
+        Ok(())
+    }
+    fn cycle(&mut self, reverse: bool) -> Result<()> {
+        let mut order = vec![Zone::Nav, Zone::Main];
+        if !self.view.rows.is_empty() {
+            order.push(Zone::Side);
+        }
+        if self.view.page == Page::Home && !self.events.is_empty() {
+            order.push(Zone::Feed);
+        }
+        let i = order.iter().position(|z| *z == self.view.zone).unwrap_or(0);
+        self.focus(order[(i + if reverse { order.len() - 1 } else { 1 }) % order.len()])
+    }
+    fn select(&mut self, zone: Zone, index: usize) -> Result<()> {
+        let view = &mut self.view;
+        match zone {
+            Zone::Feed => view.feed = index,
+            Zone::Nav if view.page != Page::Projects => self.nav = index,
+            Zone::Main if view.page == Page::Projects => view.side = index,
+            Zone::Side => view.scroll = index,
+            _ if view.page == Page::Detail => view.scroll = index,
+            _ => {
+                if view.pos != index {
+                    view.pos = index;
+                    view.scroll = 0;
+                    if view.page == Page::Projects {
+                        view.side = 0;
+                        self.load_docs()?;
+                    } else if matches!(view.page, Page::Search | Page::Review) {
+                        self.select_result()?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn move_by(&mut self, zone: Zone, step: isize) -> Result<()> {
+        let v = &self.view;
+        let (index, count) = match zone {
+            Zone::Feed => (v.feed, self.events.len()),
+            Zone::Nav if v.page != Page::Projects => (self.nav, PAGES.len()),
+            Zone::Main if v.page == Page::Projects => (v.side, project::BUTTONS + v.docs.len()),
+            Zone::Main if v.page == Page::Home && v.rows.is_empty() => (v.pos, 3),
+            Zone::Side => (v.scroll, 10000),
+            _ if v.page == Page::Detail => (v.scroll, 10000),
+            _ => (v.pos, v.rows.len()),
+        };
+        self.select(zone, shift(index, step, count))
+    }
+    fn mouse(&mut self, e: MouseEvent) -> Result<()> {
+        if std::env::var_os("OLYMPUS_NO_MOUSE").is_some() {
+            return Ok(());
+        }
+        let point = (e.column, e.row).into();
+        if matches!(e.kind, Mouse::ScrollUp | Mouse::ScrollDown) {
+            let g = Grid::new(self.size, self.view.zone, self.view.page == Page::Home);
+            for (r, z) in [
+                (g.main, Zone::Main),
+                (g.detail, Zone::Side),
+                (g.nav, Zone::Nav),
+                (g.events, Zone::Feed),
+            ] {
+                if r.contains(point) {
+                    return self.move_by(z, if e.kind == Mouse::ScrollUp { -1 } else { 1 });
+                }
+            }
+            return Ok(());
+        }
+        let Mouse::Down(button) = e.kind else {
+            return Ok(());
+        };
+        let hit = self
+            .hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(point))
+            .map(|(_, h)| *h);
+        if button == MouseButton::Right {
+            if let Some(Hit::Select(z, i)) = hit {
+                self.focus(z)?;
+                self.select(z, i)?;
+            }
+            self.palette();
+            return Ok(());
+        }
+        if button != MouseButton::Left {
+            return Ok(());
+        }
+        let Some(hit) = hit else { return Ok(()) };
+        let double = self
+            .last_click
+            .is_some_and(|(h, then)| h == hit && then.elapsed() < Duration::from_millis(460));
+        self.last_click = if double {
+            None
+        } else {
+            Some((hit, Instant::now()))
+        };
+        match hit {
+            Hit::Act(a) => self.direct(a),
+            Hit::Navigate(page) => self.navigate(page),
+            Hit::Select(z, i) => {
+                self.focus(z)?;
+                self.select(z, i)?;
+                if double
+                    || (self.view.page == Page::Projects && z == Zone::Main && i < project::BUTTONS)
+                {
+                    self.enter()?;
+                }
+                Ok(())
+            }
+        }
+    }
+    fn viewpoint(&mut self) -> Result<()> {
+        let l = self.old.look;
+        if !self.id().is_empty()
+            && !self.id().starts_with("item:")
+            && !self.id().starts_with("draft:")
+        {
+            self.menu(
+                l.t("视角", "View"),
+                [Page::Library, Page::Museum, Page::Timeline, Page::Palace]
+                    .into_iter()
+                    .map(|p| (p.name(l).into(), Action::Lens(p)))
+                    .collect(),
+            );
+        } else {
+            self.old.message = l.t("此项没有其他视角", "No other views").into();
+        }
+        Ok(())
+    }
+    pub(super) fn handle(&mut self, event: Event) -> Result<()> {
+        let code = key(&event);
+        if self.modal.is_some() {
+            return self.modal_event(event);
+        }
+        if !matches!(self.old.overlay, Overlay::None) {
+            self.old.overlay_event(event)?;
+            if matches!(self.old.overlay, Overlay::None) {
+                self.refresh()?;
+            }
+            return Ok(());
+        }
+        if let Event::Mouse(e) = event {
+            if self.legacy || self.old.desk.is_some() {
+                if matches!(e.kind, Mouse::ScrollUp | Mouse::ScrollDown) {
+                    let key = if e.kind == Mouse::ScrollUp {
+                        Key::Up
+                    } else {
+                        Key::Down
+                    };
+                    self.old
+                        .handle(Event::Key(crossterm::event::KeyEvent::from(key)))?;
+                }
+                return Ok(());
+            }
+            return self.mouse(e);
+        }
+        let Some(k) = code else { return Ok(()) };
+        self.old.message.clear();
+        if self.lookup.is_some() {
+            self.lookup = None;
+            self.generation += 1;
+            if k == Key::Esc {
+                return Ok(());
+            }
+        }
+        if ctrl(&event, 'c') {
+            return self.direct(Action::Quit);
+        }
+        if ctrl(&event, 'n') {
+            return self.direct(Action::Note);
+        }
+        if ctrl(&event, 'k') {
+            return self.direct(Action::Prompt(Prompt::Query));
+        }
+        if ctrl(&event, 'p') {
+            self.palette();
+            return Ok(());
+        }
+        if ctrl(&event, 'z') {
+            return self.direct(Action::UndoNote);
+        }
+        if self.legacy || self.old.desk.is_some() {
+            if k == Key::Esc && self.old.desk.is_none() && self.old.query.is_empty() {
+                return self.back();
+            }
+            self.close = self.old.handle(event)?;
+            if !self.legacy && self.old.desk.is_none() {
+                self.refresh()?;
+            }
+            return Ok(());
+        }
+        let zone = self.view.zone;
+        let per_page = Grid::new(self.size, zone, self.view.page == Page::Home)
+            .main
+            .height
+            .saturating_sub(3)
+            .max(1) as isize;
+        match k {
+            Key::Char('q') => self.direct(Action::Quit)?,
+            Key::Esc if !self.view.query.is_empty() && self.view.page != Page::Search => {
+                self.view.query.clear();
+                self.refresh()?;
+            }
+            Key::Esc => self.back()?,
+            Key::Char('1') => self.focus(Zone::Nav)?,
+            Key::Char('2') => self.focus(Zone::Main)?,
+            Key::Char('3') => self.focus(Zone::Side)?,
+            Key::Up | Key::Char('k') => self.move_by(zone, -1)?,
+            Key::Down | Key::Char('j') => self.move_by(zone, 1)?,
+            Key::PageUp => self.move_by(zone, -per_page)?,
+            Key::PageDown => self.move_by(zone, per_page)?,
+            Key::Home => self.move_by(zone, isize::MIN)?,
+            Key::End => self.move_by(zone, isize::MAX)?,
+            Key::Tab if self.view.page == Page::Search => self.direct(Action::FilterFiles)?,
+            Key::Tab | Key::Right => self.cycle(false)?,
+            Key::BackTab | Key::Left => self.cycle(true)?,
+            Key::Enter => self.enter()?,
+            Key::F(2) => self.viewpoint()?,
+            Key::F(3) => self.old.look.next_theme(),
+            Key::F(4) => self.navigate(Page::Monitor)?,
+            Key::F(5) => self.old.open_desk(super::super::desk::Page::Files)?,
+            Key::F(6) if !self.old.demo() => {
+                self.old.open_recent()?;
+                self.legacy = self.old.desk.is_none();
+            }
+            Key::Char('/') => self.form(if matches!(self.view.page, Page::Home | Page::Search) {
+                Prompt::Query
+            } else {
+                Prompt::Filter
+            }),
+            Key::Char('?') => self.help(),
+            Key::Char('b') if self.current()["kind"] == "project" => self.direct(Action::Pin)?,
+            Key::Char('.') if self.current()["kind"] == "project" => self.form(Prompt::Next),
+            Key::Char('o') => self.locate(false)?,
+            Key::Char('O') => self.locate(true)?,
+            Key::Char('f') => self.direct(Action::Files)?,
+            Key::Char('r') => self.direct(Action::Register)?,
+            Key::Char('g') if !self.old.demo() => self.direct(Action::Access)?,
+            Key::Char('I') if !self.old.demo() => self.bridge(Command::Model)?,
+            Key::Char('c') if !self.old.demo() => self.bridge(Command::Ocr)?,
+            Key::Char('v') => self.bridge(Command::Text(false))?,
+            Key::Char('s') => self.bridge(Command::Scan)?,
+            Key::Char('x') => self.bridge(Command::Cancel)?,
+            Key::Char('n') => self.bridge(Command::New)?,
+            Key::Char('e') => self.bridge(Command::Title)?,
+            Key::Char('t') => self.bridge(Command::Tag)?,
+            Key::Char('a') => self.bridge(Command::Alias)?,
+            Key::Char('l') => self.bridge(Command::Related)?,
+            Key::Char('p') => self.bridge(Command::Paths)?,
+            Key::Char('m') => self.bridge(Command::Move)?,
+            Key::Char('u') => self.bridge(Command::Undo)?,
+            Key::Char('i') => self.bridge(Command::Ask)?,
+            _ => {}
+        }
+        Ok(())
+    }
+}

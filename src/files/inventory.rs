@@ -765,7 +765,7 @@ pub fn recent(db: &Connection, query: &str, offset: usize, limit: usize) -> Resu
     Ok(json!({"total":total,"offset":offset,"updated_at":updated_at,"rows":rows}))
 }
 
-pub(super) fn project_folder(db: &Connection, path: &Path) -> Result<PathBuf> {
+pub(crate) fn project_folder(db: &Connection, path: &Path) -> Result<PathBuf> {
     let source = Source::check(db, path)?;
     ensure!(!source.single, "项目路径必须是目录");
     Ok(source.path)

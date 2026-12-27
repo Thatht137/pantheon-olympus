@@ -9,6 +9,7 @@ mod model;
 mod monitor;
 mod prometheus;
 mod ui;
+mod workspace;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
@@ -41,6 +42,8 @@ struct Args {
     json: bool,
     #[arg(long, global = true)]
     no_color: bool,
+    #[arg(long, help = "使用原版工作台布局")]
+    classic: bool,
     #[cfg(windows)]
     #[arg(
         long,
@@ -488,7 +491,7 @@ fn run(args: Args) -> Result<u8> {
         args.workspace
     };
     let Some(command) = args.command else {
-        ui::run(workspace, look, native)?;
+        ui::run(workspace, look, native, args.classic)?;
         return Ok(0);
     };
     if matches!(command, Mcp | Harness { .. }) {

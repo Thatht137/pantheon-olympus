@@ -13,6 +13,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/004_inventory.sql"),
     include_str!("../migrations/005_collections.sql"),
     include_str!("../migrations/006_updates.sql"),
+    include_str!("../migrations/007_workspace.sql"),
 ];
 const APP: i64 = 0x4f4c5950;
 const FILE: &str = "olympus.sqlite";

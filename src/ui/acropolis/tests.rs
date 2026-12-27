@@ -1,0 +1,227 @@
+use super::*;
+use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::{backend::TestBackend, Terminal};
+use rusqlite::Connection;
+use std::fs;
+use unicode_width::UnicodeWidthStr;
+
+fn press(deck: &mut Deck, k: Key) {
+    deck.handle(Event::Key(KeyEvent::new(k, KeyModifiers::NONE)))
+        .unwrap()
+}
+fn shortcut(deck: &mut Deck, k: char) {
+    deck.handle(Event::Key(KeyEvent::new(
+        Key::Char(k),
+        KeyModifiers::CONTROL,
+    )))
+    .unwrap()
+}
+fn input(deck: &mut Deck, text: &str) {
+    deck.handle(Event::Paste(text.into())).unwrap();
+    press(deck, Key::Enter);
+}
+fn click(deck: &mut Deck, x: u16, y: u16) {
+    deck.handle(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .unwrap()
+}
+fn fixture(count: usize) -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    db::migrate(&db).unwrap();
+    db.execute("INSERT INTO settings VALUES('mode','local')", [])
+        .unwrap();
+    for n in 0..count {
+        db.execute(
+            "INSERT INTO records(id,title,kind,number) VALUES(?1,?2,'project',?3)",
+            rusqlite::params![format!("proj{n}"), format!("合成项目{n:02}"), n],
+        )
+        .unwrap();
+    }
+    db
+}
+fn dashboard(db: &Connection) -> Deck<'_> {
+    Deck::new(App::prepare(db, "scratch", Look::new(false, false), false).unwrap()).unwrap()
+}
+fn render(deck: &mut Deck, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| deck.draw(f)).unwrap();
+    let mut out = String::new();
+    for row in t.backend().buffer().content().chunks(w.into()) {
+        let mut skip = 0;
+        for cell in row {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            out.push_str(cell.symbol());
+            skip = cell.symbol().width().saturating_sub(1);
+        }
+        out.push('\n');
+    }
+    out
+}
+fn snapshot(name: &str, text: &str) {
+    if let Some(dir) = std::env::var_os("OLYMPUS_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{name}.txt")), text).unwrap();
+    }
+}
+const SIZES: [(u16, u16); 5] = [(80, 24), (112, 30), (136, 31), (144, 42), (180, 55)];
+
+#[test]
+fn home_rects_and_stable_context() {
+    let g = Grid::new(Rect::new(0, 0, 136, 31), Zone::Main, true);
+    assert_eq!(g.cpu, Rect::new(0, 1, 57, 7));
+    assert_eq!(g.memory, Rect::new(57, 1, 36, 7));
+    assert_eq!(g.io, Rect::new(93, 1, 43, 7));
+    assert_eq!(g.nav, Rect::new(0, 8, 20, 22));
+    assert_eq!(g.main, Rect::new(20, 8, 73, 14));
+    assert_eq!(g.detail, Rect::new(93, 8, 43, 14));
+    assert_eq!(g.events, Rect::new(20, 22, 116, 8));
+    let db = fixture(28);
+    ws::configure(&db, "proj21", "next_step", "测试空载噪声").unwrap();
+    ws::remember(&db, "proj21", "project", "复测步骤.txt", "OPEN").unwrap();
+    let mut deck = dashboard(&db);
+    assert_eq!(deck.id(), "proj21");
+    for (w, h) in SIZES {
+        let text = render(&mut deck, w, h);
+        snapshot(&format!("home-{w}x{h}"), &text);
+        assert!(!text.contains("新发现"));
+        assert!(text.contains("合成项目21"));
+        assert!(text.lines().last().unwrap().contains("查找"));
+        assert!(!text.lines().last().unwrap().contains("Enter"));
+        if w >= 114 {
+            assert!(text.contains("测试空载噪声"));
+        }
+        for p in PAGES {
+            let mut d = dashboard(&db);
+            if p != Page::Monitor {
+                d.navigate(p).unwrap();
+            }
+            let page = render(&mut d, w, h);
+            if p != Page::Monitor {
+                snapshot(&format!("{}-{w}x{h}", p.en()), &page);
+            }
+        }
+    }
+    for n in 0..6 {
+        let text = render(&mut deck, 136, 31);
+        snapshot(&format!("theme-{n}"), &text);
+        press(&mut deck, Key::F(3));
+    }
+    press(&mut deck, Key::Down);
+    assert!(!render(&mut deck, 136, 31).contains("测试空载噪声"));
+    click(&mut deck, 31, 10);
+    assert!(!deck.id().is_empty());
+    assert_eq!(ws::last(&db).unwrap().as_deref(), Some("proj21"));
+    for (w, h) in [(36, 9), (78, 21), (1, 1), (10, 4)] {
+        render(&mut deck, w, h);
+    }
+}
+
+#[test]
+fn real_files_note_search_back_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("回声测试");
+    fs::create_dir(&dir).unwrap();
+    for i in 1..=4 {
+        fs::write(dir.join(format!("0{i}.txt")), format!("第{i}步")).unwrap();
+    }
+    let db = fixture(0);
+    let project = crate::register(&db, &dir).unwrap();
+    files::scan(&db, &AtomicBool::new(false), |_| {}).unwrap();
+    let mut deck = dashboard(&db);
+    press(&mut deck, Key::Enter);
+    assert_eq!(deck.view.docs.len(), 4);
+    for _ in 0..project::BUTTONS + 2 {
+        press(&mut deck, Key::Down);
+    }
+    assert_eq!(deck.doc().unwrap()["title"], "03.txt");
+    shortcut(&mut deck, 'n');
+    input(&mut deck, "双峰会不会来自采样？");
+    assert!(deck.modal.is_none(), "{}", deck.old.message);
+    assert_eq!(deck.doc().unwrap()["title"], "03.txt");
+    let note_id = deck.last_note.clone();
+    let src: String = db
+        .query_row(
+            "SELECT anchor FROM captures WHERE record_id=?",
+            [&note_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(src.ends_with("03.txt"));
+    shortcut(&mut deck, 'k');
+    input(&mut deck, "双峰");
+    assert_eq!(deck.id(), note_id);
+    press(&mut deck, Key::Enter);
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.view.query, "双峰");
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.doc().unwrap()["title"], "03.txt");
+    press(&mut deck, Key::Enter);
+    press(&mut deck, Key::Esc);
+    press(&mut deck, Key::Char('.'));
+    input(&mut deck, "先测空载噪声");
+    press(&mut deck, Key::Char('?'));
+    press(&mut deck, Key::Esc);
+    drop(deck);
+    let mut next = dashboard(&db);
+    assert_eq!(next.id(), project["id"]);
+    assert!(render(&mut next, 136, 31).contains("先测空载噪声"));
+    press(&mut next, Key::Enter);
+    assert_eq!(next.doc().unwrap()["title"], "03.txt");
+    assert_eq!(ws::find(&db, "双峰", false).unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(dir.join("03.txt")).unwrap(), "第3步");
+}
+#[test]
+fn notes_cancel_keep_remove_context_and_undo() {
+    let db = fixture(3);
+    let mut deck = dashboard(&db);
+    shortcut(&mut deck, 'n');
+    deck.handle(Event::Paste("q123草稿".to_owned())).unwrap();
+    press(&mut deck, Key::Esc);
+    press(&mut deck, Key::Down);
+    press(&mut deck, Key::Enter);
+    assert_eq!(deck.draft, "q123草稿");
+    shortcut(&mut deck, 'n');
+    press(&mut deck, Key::Tab);
+    press(&mut deck, Key::Enter);
+    assert!(db
+        .prepare("SELECT 1 FROM captures WHERE source_id IS NULL AND anchor=''")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    assert!(ws::last(&db).unwrap().is_none());
+    shortcut(&mut deck, 'z');
+    assert!(ws::find(&db, "草稿", false).unwrap().is_empty());
+    assert!(!deck.close);
+    deck.draft = "留存".into();
+    press(&mut deck, Key::Char('q'));
+    assert!(matches!(
+        deck.modal,
+        Some(Modal::Confirm { yes: false, .. })
+    ));
+    press(&mut deck, Key::Enter);
+    assert!(!deck.close);
+}
+#[test]
+fn object_fifty_survives_navigation() {
+    let db = fixture(90);
+    let mut deck = dashboard(&db);
+    shortcut(&mut deck, 'k');
+    input(&mut deck, "合成");
+    for _ in 0..49 {
+        press(&mut deck, Key::Down)
+    }
+    let id = deck.id().to_owned();
+    press(&mut deck, Key::Enter);
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.view.query, "合成");
+    assert_eq!(deck.id(), id);
+    assert_eq!(deck.view.pos, 49);
+}

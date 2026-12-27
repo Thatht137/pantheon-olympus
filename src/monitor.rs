@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 mod git;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod pulse;
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(windows)]
@@ -15,7 +16,7 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
-pub use git::{repositories, repositories_until};
+pub use git::{approved_repositories, repositories, repositories_until};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = MIB * 1024;

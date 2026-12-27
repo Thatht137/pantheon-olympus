@@ -1,0 +1,248 @@
+use crate::{
+    catalog::{self, rows},
+    db, files,
+};
+use anyhow::{ensure, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+mod search;
+pub use search::find;
+
+pub fn device() -> String {
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    format!(
+        "{:x}",
+        Sha256::digest(format!("{}:{host}", std::env::consts::OS))
+    )
+}
+
+pub fn preference(db: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT value FROM settings WHERE key=?", [key], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+pub fn set(db: &Connection, key: &str, val: &str) -> Result<()> {
+    ensure!(!db::is_demo(db), "演示只读");
+    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", [key, val])?;
+    Ok(())
+}
+
+pub fn activity(
+    db: &Connection,
+    source: &str,
+    object: &str,
+    label: &str,
+    target: &str,
+) -> Result<()> {
+    if db::is_demo(db) || preference(db, "history")?.as_deref() == Some("off") {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT INTO activities(source,object_id,label,target) VALUES(?,?,?,?)",
+        [source, object, label, target],
+    )?;
+    Ok(())
+}
+
+pub fn remember(db: &Connection, id: &str, route: &str, anchor: &str, action: &str) -> Result<()> {
+    if db::is_demo(db)
+        || id.is_empty()
+        || id.starts_with("draft:")
+        || preference(db, "history")?.as_deref() == Some("off")
+    {
+        return Ok(());
+    }
+    let Some(title) = db
+        .query_row("SELECT title FROM records WHERE id=?", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let tx = db.unchecked_transaction()?;
+    let machine = device();
+    tx.execute("INSERT INTO work_context(device,object_id,title,route,anchor,last_action,touched)
+        VALUES(?1,?2,?3,?4,?5,?6,max(cast(unixepoch('subsec')*1000 AS INTEGER),ifnull((SELECT max(touched)+1 FROM work_context WHERE device=?1),0)))
+        ON CONFLICT(device,object_id) DO UPDATE SET title=excluded.title,route=excluded.route,
+        anchor=CASE WHEN excluded.anchor='' THEN work_context.anchor ELSE excluded.anchor END,
+        last_action=excluded.last_action,touched=excluded.touched",
+        params![machine,id,title,route,anchor,action])?;
+    if action != "resume" {
+        activity(&tx, action, id, &title, anchor)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn last(db: &Connection) -> Result<Option<String>> {
+    let override_id = preference(db, "start_object")?.filter(|id| !id.is_empty());
+    if override_id.is_some() {
+        return Ok(override_id);
+    }
+    Ok(db
+        .query_row(
+            "SELECT object_id FROM work_context WHERE device=? ORDER BY touched DESC LIMIT 1",
+            [device()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn projects(db: &Connection, all: bool) -> Result<Vec<Value>> {
+    let mut items=rows(db,"SELECT r.id,r.title,r.kind,r.status,r.summary,r.number,r.version,
+         COALESCE((SELECT p.path FROM project_paths p WHERE p.record_id=r.id ORDER BY p.rowid LIMIT 1),
+           (SELECT path FROM roots WHERE record_id=r.id ORDER BY path LIMIT 1),'') AS path,
+         coalesce(s.pinned,0) AS pinned,s.goal,s.next_step,s.git_enabled,c.anchor,c.last_action,
+         cast(c.touched/1000 AS INTEGER) AS touched,
+         CAST(strftime('%s',r.updated_at) AS INTEGER) AS updated
+         FROM records r LEFT JOIN project_state s ON s.record_id=r.id
+         LEFT JOIN work_context c ON c.object_id=r.id AND c.device=?1
+         WHERE r.kind='project' AND (?2 OR r.status!='archived')
+         ORDER BY pinned DESC,CASE r.status WHEN 'active' THEN 0 WHEN 'incubating' THEN 1 WHEN 'planned' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END,
+            c.touched DESC, r.number IS NULL,r.number,r.updated_at DESC,r.title COLLATE NOCASE,r.id",
+            params![device(),all])?;
+    if !all {
+        if let Some(id) = last(db)?.filter(|id| !items.iter().any(|p| p["id"] == *id)) {
+            let mut one=rows(db,"SELECT coalesce(r.id,c.object_id) AS id,coalesce(r.title,c.title) AS title,
+                r.summary,coalesce(r.kind,'missing') AS kind,r.status,r.number,c.anchor,c.route,c.last_action,
+                cast(c.touched/1000 AS INTEGER) AS touched FROM (SELECT ?1 AS id) q LEFT JOIN records r ON r.id=q.id
+                LEFT JOIN work_context c ON c.object_id=q.id AND c.device=?2 WHERE r.id IS NOT NULL OR c.object_id IS NOT NULL",
+                params![id,device()])?;
+            if let Some(row) = one.pop() {
+                items.insert(0, row);
+            }
+        }
+    }
+    Ok(items)
+}
+
+pub fn events(db: &Connection) -> Result<Vec<Value>> {
+    let mut out=rows(db,"SELECT a.seq,a.object_id AS id,a.label AS title,a.source,a.happened AS touched,a.target AS anchor
+        FROM activities a WHERE a.undone=0 ORDER BY a.seq DESC LIMIT 64",[])?;
+    if out.is_empty() {
+        out=rows(db,"SELECT r.id,r.title,e.kind AS source,e.date_value AS date FROM events e
+            JOIN records r ON e.record_id=r.id WHERE e.date_value IS NOT NULL AND r.status!='archived'
+            ORDER BY e.date_value DESC,e.rowid DESC LIMIT 24",[])?;
+    }
+    Ok(out)
+}
+
+pub fn stats(db: &Connection) -> Result<[usize; 5]> {
+    Ok(db.query_row("SELECT count(*),coalesce(sum(kind IN ('experiment','study','discovery')),0),
+        (SELECT coalesce(sum(files),0) FROM inventory_sources)+(SELECT count(*) FROM files),
+        coalesce(sum(kind IN ('award','achievement','experience','exhibit')),0),
+        coalesce(sum(status='paused'),0) FROM records WHERE kind NOT IN ('file','plan') AND status!='archived'",
+        [],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?]))?)
+}
+
+pub fn docs(db: &Connection, id: &str) -> Result<Vec<Value>> {
+    let mut docs=rows(db,"SELECT DISTINCT l.path,f.id AS file_id,l.state FROM roots r
+        JOIN locations l ON r.id=l.root_id JOIN files f ON f.id=l.file_id WHERE r.record_id=?1
+        UNION SELECT l.path,l.file_id,l.state FROM record_files q JOIN locations l ON q.file_id=l.file_id
+        WHERE q.record_id=?1 ORDER BY path LIMIT 2000",[id])?;
+    for row in &mut docs {
+        row["title"] = json!(Path::new(row["path"].as_str().unwrap_or(""))
+            .file_name()
+            .and_then(|n| n.to_str()));
+    }
+    let mut originals=rows(db,"SELECT i.id AS item_id,i.title,d.path AS folder,i.modified_ns FROM project_paths p
+        JOIN inventory_sources s ON s.path=p.path JOIN inventory_directories d ON d.source_id=s.id
+        JOIN inventory_items i ON i.directory_id=d.id WHERE p.record_id=?1 ORDER BY i.modified_ns DESC,i.id DESC LIMIT 150",[id])?;
+    for row in &mut originals {
+        row["path"] = json!(PathBuf::from(row["folder"].as_str().unwrap_or(""))
+            .join(row["title"].as_str().unwrap_or("")));
+    }
+    let mut unique = std::collections::HashSet::new();
+    docs.extend(originals);
+    docs.retain(|r| unique.insert(r["path"].to_string()));
+    Ok(docs)
+}
+
+pub fn project_folder(db: &Connection, id: &str) -> Result<PathBuf> {
+    ensure!(!db::is_demo(db), "演示只读");
+    let path: String = db
+        .query_row(
+            "SELECT path FROM project_paths WHERE record_id=? ORDER BY rowid LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("没有项目目录")?;
+    files::inventory::project_folder(db, Path::new(&path))
+}
+
+pub fn configure(db: &Connection, id: &str, field: &str, value: &str) -> Result<()> {
+    ensure!(!db::is_demo(db), "演示只读");
+    ensure!(
+        matches!(field, "goal" | "next_step" | "pinned" | "git_enabled"),
+        "设置无效"
+    );
+    let tx = db.unchecked_transaction()?;
+    ensure!(
+        tx.prepare("SELECT 1 FROM records WHERE id=? AND kind='project'")?
+            .exists([id])?,
+        "项目不可用"
+    );
+    tx.execute(
+        "INSERT OR IGNORE INTO project_state(record_id) VALUES(?)",
+        [id],
+    )?;
+    tx.execute(
+        &format!("UPDATE project_state SET {field}=? WHERE record_id=?"),
+        [value, id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn capture(db: &Connection, text: &str, source: &str, anchor: &str) -> Result<String> {
+    ensure!(!db::is_demo(db) && !text.trim().is_empty(), "请输入正文");
+    let tx = db.unchecked_transaction()?;
+    let title = text.trim().chars().take(48).collect::<String>();
+    let row = catalog::edit(
+        &tx,
+        "create",
+        &json!({"kind":"idea","title":title,"summary":text.trim()}),
+    )?;
+    let id = row["id"].as_str().context("未保存")?;
+    tx.execute(
+        "INSERT INTO captures(record_id,source_id,anchor) VALUES(?1,
+        (SELECT id FROM records WHERE id=?2),?3)",
+        [id, source, anchor],
+    )?;
+    activity(&tx, "NOTE", id, &title, anchor)?;
+    tx.commit()?;
+    Ok(id.to_owned())
+}
+
+pub fn undo_note(db: &Connection, id: &str) -> Result<()> {
+    ensure!(!db::is_demo(db), "演示只读");
+    let tx = db.unchecked_transaction()?;
+    ensure!(
+        tx.execute(
+            "DELETE FROM records WHERE id=?1 AND kind='idea' AND updated_at=created_at
+        AND id IN (SELECT record_id FROM captures)
+        AND NOT EXISTS(SELECT 1 FROM links WHERE from_id=?1 OR to_id=?1)
+        AND NOT EXISTS(SELECT 1 FROM evidence WHERE record_id=?1)
+        AND NOT EXISTS(SELECT 1 FROM record_files WHERE record_id=?1)
+        AND NOT EXISTS(SELECT 1 FROM tags WHERE record_id=?1)
+        AND NOT EXISTS(SELECT 1 FROM aliases WHERE record_id=?1)
+        AND NOT EXISTS(SELECT 1 FROM inventory_refs WHERE record_id=?1)",
+            [id]
+        )? == 1,
+        "速记已经修改，请先核对"
+    );
+    tx.execute("UPDATE activities SET undone=1 WHERE object_id=?", [id])?;
+    tx.execute("DELETE FROM work_context WHERE object_id=?", [id])?;
+    tx.commit()?;
+    Ok(())
+}

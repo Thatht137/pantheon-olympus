@@ -1,0 +1,148 @@
+use super::*;
+use rusqlite::params_from_iter;
+
+pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
+    let q = q.trim();
+    ensure!(
+        !q.is_empty() && q.chars().count() <= 200,
+        "请填写 1 到 200 字"
+    );
+    if files_only {
+        let page = if db::is_demo(db) {
+            let rows=rows(db,"SELECT l.path,l.file_id,id FROM locations l JOIN record_files a ON l.file_id=a.file_id
+                JOIN records r ON r.id=a.record_id WHERE instr(lower(l.path),lower(?)) ORDER BY l.path LIMIT 200",[q])?;
+            return Ok(rows
+                .into_iter()
+                .map(|mut r| {
+                    r["title"] = r["path"].clone();
+                    r["kind"] = json!("file");
+                    r
+                })
+                .collect());
+        } else {
+            files::inventory::list(db, q, 0, 300)?
+        };
+        let mut out = page["rows"].as_array().cloned().unwrap_or_default();
+        for f in &mut out {
+            f["item_id"] = f["id"].clone();
+            f["id"] = json!(format!("item:{}", f["id"]));
+            f["kind"] = json!("file");
+            f["reason"] = json!("路径");
+        }
+        return Ok(out);
+    }
+    let mut args = Vec::new();
+    let mut tests = Vec::new();
+    let mut first = None;
+    for word in q.split_whitespace() {
+        let (key, v) = word.split_once(':').unwrap_or(("", word));
+        let param = format!("?{}", args.len() + 1);
+        let val = v.to_ascii_lowercase();
+        let condition = match key {
+            "type" | "status" if !v.is_empty() => {
+                let column = if key == "type" { "kind" } else { "status" };
+                args.push(val);
+                format!("r.{column}={param} COLLATE NOCASE")
+            }
+            "year" if v.len() == 4 && v.bytes().all(|b| b.is_ascii_digit()) => {
+                args.push(val);
+                format!(
+                    "r.id IN (SELECT record_id FROM events WHERE substr(date_value,1,4)={param})"
+                )
+            }
+            "project" if !v.is_empty() => {
+                args.push(val);
+                format!("r.id IN (SELECT id FROM records WHERE kind='project' AND instr(lower(title),{param})
+                    UNION ALL SELECT a.from_id FROM links a JOIN records p ON a.to_id=p.id
+                      WHERE a.confirmed=1 AND p.kind='project' AND instr(lower(p.title),{param})
+                    UNION ALL SELECT a.to_id FROM links a JOIN records p ON a.from_id=p.id
+                      WHERE a.confirmed=1 AND p.kind='project' AND instr(lower(p.title),{param})
+                    UNION ALL SELECT c.record_id FROM captures c JOIN records p ON c.source_id=p.id
+                      WHERE p.kind='project' AND instr(lower(p.title),{param}))")
+            }
+            "tag" if !v.is_empty() => {
+                args.push(val);
+                format!("r.id IN (SELECT record_id FROM tags WHERE lower(tag)={param})")
+            }
+            _ => {
+                let mut text = word.to_ascii_lowercase();
+                let plain_year = text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit());
+                if !plain_year {
+                    text = db
+                        .query_row("SELECT synonym FROM keywords WHERE word=?", [&text], |r| {
+                            r.get(0)
+                        })
+                        .optional()?
+                        .unwrap_or(text);
+                }
+                args.push(text);
+                if first.is_none() && !plain_year {
+                    first = Some(param.clone())
+                }
+                let date = if plain_year {
+                    format!(" UNION ALL SELECT record_id FROM events WHERE substr(date_value,1,4)={param}")
+                } else {
+                    String::new()
+                };
+                format!("r.id IN (
+                    SELECT id FROM records WHERE instr(lower(title),{param}) OR instr(lower(summary),{param})
+                         OR (number IS NOT NULL AND (printf('%02d',number)={param} OR cast(number AS TEXT)={param}))
+                    UNION ALL SELECT record_id FROM aliases WHERE instr(lower(alias),{param})
+                    UNION ALL SELECT record_id FROM tags WHERE instr(lower(tag),{param})
+                    UNION ALL SELECT record_id FROM inventory_refs WHERE instr(lower(title),{param})
+                    UNION ALL SELECT record_id FROM project_paths WHERE instr(lower(path),{param})
+                    UNION ALL SELECT record_id FROM evidence WHERE instr(lower(value),{param}) OR instr(lower(locator),{param})
+                    UNION ALL SELECT a.record_id FROM locations l JOIN record_files a ON a.file_id=l.file_id
+                              WHERE l.state!='changed' AND instr(lower(l.path),{param})
+                    UNION ALL SELECT a.record_id FROM files f JOIN record_files a ON a.file_id=f.id WHERE instr(lower(f.body),{param})
+                    {date})")
+            }
+        };
+        tests.push(condition);
+    }
+    let p = first.unwrap_or_else(|| "NULL".to_owned());
+    let query=format!("SELECT r.id,r.kind,r.title,r.status,r.number,r.summary,
+          coalesce((SELECT count(*) FROM inventory_refs a WHERE a.record_id=r.id),0) AS originals,
+          CASE WHEN r.number IS NOT NULL AND (printf('%02d',r.number)={p} OR cast(r.number AS TEXT)={p}) THEN 0
+          WHEN lower(r.title)={p} THEN 1
+          WHEN EXISTS(SELECT 1 FROM aliases a WHERE a.record_id=r.id AND instr(lower(a.alias),{p})) THEN 2
+          WHEN instr(lower(r.title),{p}) THEN 3
+          WHEN EXISTS(SELECT 1 FROM inventory_refs a WHERE a.record_id=r.id AND instr(lower(a.title),{p}))
+            OR EXISTS(SELECT 1 FROM locations l JOIN record_files a ON a.file_id=l.file_id
+                 WHERE a.record_id=r.id AND l.state!='changed' AND instr(lower(l.path),{p})) THEN 4
+          WHEN EXISTS(SELECT 1 FROM evidence e WHERE r.id=e.record_id AND
+                  (instr(lower(e.value),{p}) OR instr(lower(e.locator),{p}))) THEN 5
+          WHEN EXISTS(SELECT 1 FROM tags t WHERE t.record_id=r.id AND instr(lower(t.tag),{p})) THEN 6
+          WHEN instr(lower(r.summary),{p}) THEN 7
+          WHEN {p} IS NULL THEN 9 ELSE 8 END AS score,
+          (SELECT e.value||'  '||coalesce(e.locator,'') FROM evidence e WHERE e.record_id=r.id AND
+              (instr(lower(e.value),{p}) OR instr(lower(e.locator),{p})) ORDER BY e.review_state='verified' DESC LIMIT 1) AS evidence_hit,
+          (SELECT substr(f.body,max(1,instr(lower(f.body),{p})-20),90) FROM files f
+               JOIN record_files a ON f.id=a.file_id WHERE a.record_id=r.id AND instr(lower(f.body),{p}) LIMIT 1) AS snippet
+          FROM records r WHERE {}
+          ORDER BY score,(SELECT count(*) FROM evidence e WHERE e.record_id=r.id AND e.review_state='verified') DESC,
+          (SELECT max(touched) FROM work_context c WHERE c.object_id=r.id) DESC,r.id LIMIT 300",tests.join(" AND "));
+    let mut results = rows(db, &query, params_from_iter(args))?;
+    for r in &mut results {
+        let score = r["score"].as_u64().unwrap_or(9) as usize;
+        r["reason"] = json!(
+            [
+                "编号",
+                "标题",
+                "别名",
+                "标题",
+                "文件名",
+                "字段",
+                "标签",
+                "摘要",
+                "正文或路径",
+                "筛选"
+            ][score]
+        );
+    }
+    for mut group in catalog::drafts::groups(db, q)? {
+        group["reason"] = json!("材料组");
+        results.push(group);
+    }
+    Ok(results)
+}

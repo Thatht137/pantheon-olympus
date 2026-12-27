@@ -1,3 +1,4 @@
+mod acropolis;
 mod action;
 mod assist;
 mod desk;
@@ -111,7 +112,11 @@ impl Screen {
 }
 
 fn restore() {
-    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    let _ = execute!(
+        io::stdout(),
+        event::DisableMouseCapture,
+        DisableBracketedPaste
+    );
     let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
     let _ = terminal::disable_raw_mode();
 }
@@ -149,7 +154,7 @@ fn filter_key(mut event: Event, editing: bool) -> Option<Event> {
                 return None;
             }
             if k.modifiers.contains(KeyModifiers::CONTROL)
-                && !matches!(k.code, Key::Char('c' | 'p'))
+                && !matches!(k.code, Key::Char('c' | 'p' | 'n' | 'k' | 'z'))
             {
                 return None;
             }
@@ -374,7 +379,7 @@ fn choose_workspace(screen: &mut Screen, look: &mut Look) -> Result<Option<(Stri
     }
 }
 
-pub fn run(workspace: Option<String>, mut look: Look, native: bool) -> Result<()> {
+pub fn run(workspace: Option<String>, mut look: Look, native: bool, classic: bool) -> Result<()> {
     let mut screen = Screen::open(native)?;
     let (name, create) = if let Some(name) = workspace {
         (name, false)
@@ -390,7 +395,13 @@ pub fn run(workspace: Option<String>, mut look: Look, native: bool) -> Result<()
     if name != "demo" {
         files::recover(&db)?;
     }
-    let mut app = App::new(&db, &name, look)?;
+    let mut app = App::prepare(&db, &name, look, classic)?;
+    if !classic {
+        if matches!(screen, Screen::Console(_)) && std::env::var_os("OLYMPUS_NO_MOUSE").is_none() {
+            execute!(io::stdout(), event::EnableMouseCapture)?;
+        }
+        return acropolis::run(app, &mut screen);
+    }
     loop {
         if let Err(err) = app.tick() {
             app.fail(err);

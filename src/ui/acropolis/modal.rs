@@ -1,0 +1,574 @@
+use super::{layout::*, *};
+
+impl Prompt {
+    fn title(self, l: Look) -> &'static str {
+        match self {
+            Self::Note => l.t("速记", "Quick note"),
+            Self::Query => l.t("全库查找", "Search workspace"),
+            Self::Filter => l.t("当前页", "Filter page"),
+            Self::Next => l.t("记录停点", "Next step"),
+            Self::Goal => l.t("当前目标", "Goal"),
+            Self::Keyword => l.t("同义词  词语 = 别名", "Synonym  word = alias"),
+        }
+    }
+}
+
+fn filtered(items: &[(String, Action)], query: &str) -> Vec<usize> {
+    let words = query.to_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            let name = format!("{} {:?}", entry.0, entry.1).to_lowercase();
+            words.split_whitespace().all(|word| name.contains(word))
+        })
+        .map(|(n, _)| n)
+        .collect()
+}
+
+impl Deck<'_> {
+    pub(super) fn form(&mut self, prompt: Prompt) {
+        let text = match prompt {
+            Prompt::Note => &self.draft,
+            Prompt::Query | Prompt::Filter => &self.view.query,
+            Prompt::Next => field(self.current(), "next_step"),
+            Prompt::Goal => field(self.current(), "goal"),
+            Prompt::Keyword => "",
+        };
+        self.modal = Some(Modal::Form {
+            prompt,
+            editor: Editor::new(text),
+            source: true,
+        });
+    }
+    pub(super) fn menu(&mut self, title: &str, items: Vec<(String, Action)>) {
+        self.modal = Some(Modal::Menu {
+            title: title.into(),
+            items,
+            filter: Editor::default(),
+            pos: 0,
+        })
+    }
+
+    pub(super) fn help(&mut self) {
+        let l = self.old.look;
+        let mut lines = vec![
+            l.t("Ctrl+K   全库查找", "Ctrl+K   Search workspace"),
+            l.t(
+                "Ctrl+N   速记    Tab  切换来源",
+                "Ctrl+N   Note    Tab  Include source",
+            ),
+            l.t("Ctrl+Z   撤销速记", "Ctrl+Z   Undo note"),
+            l.t("Ctrl+P   命令面板", "Ctrl+P   Commands"),
+            l.t(
+                "1 2 3    导航   主区   详情",
+                "1 2 3    Navigation   Main   Detail",
+            ),
+            l.t("Tab      切区    Esc  返回", "Tab      Focus    Esc  Back"),
+            l.t(
+                "↑↓ j k   选择    Enter  进入",
+                "↑↓ j k   Select    Enter  Open",
+            ),
+            l.t(
+                "F2  视角    F3  主题    F4  工具",
+                "F2  View    F3  Theme    F4  Tools",
+            ),
+            l.t("F5  文件    F6  最近更新", "F5  Files    F6  Recent"),
+            l.t(
+                "o  定位    O  打开    f  原件",
+                "o  Locate    O  Open    f  Files",
+            ),
+            l.t(
+                "r  登记    s  扫描    x  取消",
+                "r  Register    s  Scan    x  Cancel",
+            ),
+            l.t(
+                "n  新建    e  标题    t  标签    a  别名",
+                "n  New    e  Title    t  Tag    a  Alias",
+            ),
+            l.t(
+                "l  关联    p  路径    m  移动    u  撤销",
+                "l  Links    p  Path    m  Move    u  Undo",
+            ),
+            l.t(
+                "c  识别    v  正文    i  提问    I  模型    g  审核",
+                "c  OCR    v  Text    i  Ask    I  Model    g  Review",
+            ),
+            l.t("/  查找    q  退出", "/  Search    q  Quit"),
+        ];
+        if self.view.page == Page::Search {
+            lines.insert(0, l.t("Tab  档案与文件", "Tab  Records / files"));
+        }
+        if matches!(self.view.page, Page::Projects | Page::Home) {
+            lines.insert(0, l.t("b  置顶    .  记录停点", "b  Pin    .  Next step"));
+        }
+        self.old.sheet(
+            l.t("操作帮助", "Help"),
+            lines.into_iter().map(String::from).collect(),
+            None,
+            None,
+        );
+    }
+
+    pub(super) fn project_menu(&mut self) {
+        let l = self.old.look;
+        let mut entries = vec![
+            (l.t("速记", "Quick note").into(), Action::Note),
+            (
+                l.t("记录停点", "Next step").into(),
+                Action::Prompt(Prompt::Next),
+            ),
+            (
+                l.t("编辑目标", "Set goal").into(),
+                Action::Prompt(Prompt::Goal),
+            ),
+            (
+                if self.current()["pinned"] == 1 {
+                    l.t("取消置顶", "Unpin")
+                } else {
+                    l.t("置顶", "Pin")
+                }
+                .into(),
+                Action::Pin,
+            ),
+            (l.t("设为下次入口", "Start here").into(), Action::Startup),
+            (l.t("查看文件", "Files").into(), Action::Files),
+            (l.t("打开目录", "Open folder").into(), Action::Folder),
+            (
+                if self.current()["git_enabled"] == 1 {
+                    l.t("停止读取 Git", "Disable Git")
+                } else {
+                    l.t("允许只读 Git 状态", "Allow read-only Git")
+                }
+                .into(),
+                Action::Git,
+            ),
+        ];
+        if self
+            .old
+            .featured
+            .as_ref()
+            .is_some_and(|(v, _, _)| v == self.id())
+        {
+            entries.insert(
+                0,
+                (
+                    self.old.section_name(Section::Highlights).into(),
+                    Action::Featured,
+                ),
+            );
+        }
+        self.menu(l.t("项目", "Project"), entries);
+    }
+
+    pub(super) fn palette(&mut self) {
+        let l = self.old.look;
+        let mut items = vec![
+            (
+                l.t("Ctrl+K   全库查找", "Ctrl+K   Search workspace").into(),
+                Action::Prompt(Prompt::Query),
+            ),
+            (
+                l.t("Ctrl+N   速记", "Ctrl+N   Quick note").into(),
+                Action::Note,
+            ),
+            (l.t("返回总览", "Home").into(), Action::Home),
+            (l.t("恢复上次工作", "Resume work").into(), Action::Resume),
+            (
+                l.t("返回上一个对象", "Back to previous object").into(),
+                Action::Back,
+            ),
+            (
+                l.t("r   登记项目", "r   Register project").into(),
+                Action::Register,
+            ),
+            (
+                l.t("g   MCP 交接", "g   MCP handoff").into(),
+                Action::Access,
+            ),
+            (
+                l.t("查看最近速记", "View last note").into(),
+                Action::LastNote,
+            ),
+            (
+                l.t("Ctrl+Z   撤销速记", "Ctrl+Z   Undo note").into(),
+                Action::UndoNote,
+            ),
+            (
+                l.t("同义词", "Synonym").into(),
+                Action::Prompt(Prompt::Keyword),
+            ),
+            (l.t("设为下次入口", "Start here").into(), Action::Startup),
+            (
+                l.t("取消指定入口", "Use last activity").into(),
+                Action::Reset,
+            ),
+            (
+                l.t("暂停或恢复历史", "Toggle history").into(),
+                Action::History,
+            ),
+            (
+                l.t("清除工作历史", "Clear history").into(),
+                Action::ClearHistory,
+            ),
+            (l.t("设置", "Settings").into(), Action::Settings),
+            (l.t("快捷键", "Shortcuts").into(), Action::Help),
+            (l.t("档案命令", "Archive commands").into(), Action::Legacy),
+        ];
+        if self.current()["kind"] == "project" {
+            items.insert(
+                2,
+                (
+                    l.t("记录停点", "Next step").into(),
+                    Action::Prompt(Prompt::Next),
+                ),
+            );
+            items.insert(
+                3,
+                (
+                    l.t("编辑目标", "Set goal").into(),
+                    Action::Prompt(Prompt::Goal),
+                ),
+            );
+            items.insert(4, (l.t("置顶或取消置顶", "Toggle pin").into(), Action::Pin));
+        }
+        if self.old.featured.is_some() {
+            items.push((
+                self.old.section_name(Section::Highlights).into(),
+                Action::Featured,
+            ));
+        }
+        for page in PAGES {
+            items.push((page.name(l).into(), Action::Page(page)));
+        }
+        self.menu(l.t("命令", "Commands"), items);
+    }
+
+    pub(super) fn anchor(&self) -> String {
+        let row = self.doc().unwrap_or_else(|| self.current());
+        let file = field(row, "path");
+        if field(row, "kind") == "project" || file.is_empty() {
+            field(row, "anchor").into()
+        } else {
+            file.into()
+        }
+    }
+
+    fn submit(&mut self, prompt: Prompt, val: &str, source: bool) -> Result<()> {
+        let db = self.old.db;
+        let l = self.old.look;
+        let id = self.id().to_owned();
+        let text = val.trim();
+        match prompt {
+            Prompt::Note => {
+                let project = field(self.current(), "project");
+                let origin = if !source {
+                    ""
+                } else if project.is_empty() {
+                    &id
+                } else {
+                    project
+                };
+                let anchor = if source { self.anchor() } else { String::new() };
+                self.last_note = ws::capture(db, text, origin, &anchor)?;
+                self.draft.clear();
+                self.old.message = l.t("速记已保存", "Note saved").into();
+                self.refresh()?;
+            }
+            Prompt::Query => self.find(text.into(), false)?,
+            Prompt::Filter => {
+                self.view.query = text.into();
+                self.refresh()?;
+            }
+            Prompt::Next | Prompt::Goal => {
+                let key = if prompt == Prompt::Next {
+                    "next_step"
+                } else {
+                    "goal"
+                };
+                ws::configure(db, &id, key, text)?;
+                ws::remember(db, &id, "project", &self.anchor(), "EDIT")?;
+                self.refresh()?;
+                self.old.message = l.t("已保存", "Saved").into();
+            }
+            Prompt::Keyword => {
+                let (a, b) = text.split_once('=').context("词语 = 别名")?;
+                ensure!(
+                    !a.trim().is_empty() && !b.trim().is_empty() && !self.old.demo(),
+                    "同义词无效"
+                );
+                db.execute(
+                    "INSERT OR REPLACE INTO keywords(word,synonym) VALUES(?,?)",
+                    [a.trim(), b.trim()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn modal_event(&mut self, mut event: Event) -> Result<()> {
+        if let Event::Mouse(e) = event {
+            use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEventKind as Kind};
+            let code = match e.kind {
+                Kind::ScrollUp => Key::Up,
+                Kind::ScrollDown => Key::Down,
+                Kind::Down(MouseButton::Left) => {
+                    let Some((_, index)) = self
+                        .choices
+                        .iter()
+                        .find(|(r, _)| r.contains((e.column, e.row).into()))
+                    else {
+                        return Ok(());
+                    };
+                    match self.modal.as_mut() {
+                        Some(Modal::Menu { pos, .. } | Modal::NoteExit { pos, .. }) => {
+                            *pos = *index;
+                            Key::Enter
+                        }
+                        Some(Modal::Confirm { yes, .. }) => {
+                            *yes = *index == 1;
+                            Key::Enter
+                        }
+                        Some(Modal::Form { .. }) if *index == 1 => Key::Enter,
+                        _ => Key::Esc,
+                    }
+                }
+                _ => return Ok(()),
+            };
+            event = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        let Some(mut m) = self.modal.take() else {
+            return Ok(());
+        };
+        let k = key(&event);
+        match &mut m {
+            Modal::Form {
+                prompt,
+                editor,
+                source,
+            } => match k {
+                Some(Key::Esc) => {
+                    if *prompt == Prompt::Note && !editor.value.trim().is_empty() {
+                        self.modal = Some(Modal::NoteExit {
+                            draft: editor.value.clone(),
+                            source: *source,
+                            pos: 0,
+                        });
+                    }
+                    return Ok(());
+                }
+                Some(Key::Tab | Key::BackTab) if *prompt == Prompt::Note => *source = !*source,
+                Some(Key::Tab | Key::BackTab)
+                    if matches!(prompt, Prompt::Filter | Prompt::Query)
+                        && self.view.page != Page::Home =>
+                {
+                    *prompt = if *prompt == Prompt::Filter {
+                        Prompt::Query
+                    } else {
+                        Prompt::Filter
+                    }
+                }
+                Some(Key::Enter) => {
+                    let result = self.submit(*prompt, &editor.value, *source);
+                    if let Err(err) = result {
+                        self.old.message = err.to_string();
+                        self.modal = Some(m);
+                    }
+                    return Ok(());
+                }
+                _ => editor.edit(event),
+            },
+            Modal::Menu {
+                items, filter, pos, ..
+            } => {
+                let matches = filtered(items, &filter.value);
+                let last = matches.len().saturating_sub(1);
+                match k {
+                    Some(Key::Esc) => return Ok(()),
+                    Some(Key::Up | Key::BackTab) => *pos = if *pos == 0 { last } else { *pos - 1 },
+                    Some(Key::Down | Key::Tab) => *pos = if *pos >= last { 0 } else { *pos + 1 },
+                    Some(Key::PageDown) => *pos = (*pos + 10).min(last),
+                    Some(Key::PageUp) => *pos = pos.saturating_sub(10),
+                    Some(Key::Enter) => {
+                        if let Some(index) = matches.get(*pos) {
+                            return self.direct(items[*index].1);
+                        }
+                    }
+                    _ => {
+                        filter.edit(event);
+                        *pos = 0;
+                    }
+                }
+            }
+            Modal::Confirm { action, yes, .. } => match k {
+                Some(Key::Esc) => return Ok(()),
+                Some(Key::Enter) => {
+                    if *yes {
+                        return self.direct(*action);
+                    }
+                    return Ok(());
+                }
+                Some(Key::Right) => *yes = true,
+                Some(Key::Left) => *yes = false,
+                Some(Key::Tab | Key::BackTab) => *yes = !*yes,
+                _ => {}
+            },
+            Modal::NoteExit { draft, source, pos } => match k {
+                Some(Key::Up | Key::BackTab) => *pos = (*pos + 2) % 3,
+                Some(Key::Down | Key::Tab) => *pos = (*pos + 1) % 3,
+                Some(Key::Esc | Key::Enter) => {
+                    if *pos == 0 || k == Some(Key::Esc) {
+                        self.modal = Some(Modal::Form {
+                            prompt: Prompt::Note,
+                            editor: Editor::new(draft),
+                            source: *source,
+                        });
+                    } else if *pos == 1 {
+                        self.draft = draft.clone()
+                    } else {
+                        self.draft.clear()
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            },
+        }
+        self.modal = Some(m);
+        Ok(())
+    }
+
+    pub(super) fn dialog(&mut self, f: &mut Frame) {
+        let l = self.old.look;
+        let area = f.area();
+        f.buffer_mut().set_style(area, l.shade());
+        let source_hint = self.anchor();
+        let name = field(self.current(), "title").to_owned();
+        match self.modal.as_mut().unwrap() {
+            Modal::Form {
+                prompt,
+                editor,
+                source,
+            } => {
+                let r = l.popup(f, area, prompt.title(l), 82, 7);
+                editor.draw(f, r, 0, l);
+                let note = if !self.old.message.is_empty() {
+                    self.old.message.clone()
+                } else if *prompt == Prompt::Note && *source {
+                    format!("{name}  {source_hint}")
+                } else {
+                    String::new()
+                };
+                cell(f, r, 0, 2, r.width, &path(&note, r.width), l.soft());
+                let y = r.height.saturating_sub(1);
+                self.choices.push((part(r, 0, y, 12, 1), 1));
+                self.choices.push((part(r, 13, y, 12, 1), 0));
+                let save = if matches!(prompt, Prompt::Query | Prompt::Filter) {
+                    l.t("查找", "Find")
+                } else {
+                    l.t("保存", "Save")
+                };
+                hints(
+                    f,
+                    part(r, 0, r.height.saturating_sub(1), r.width, 1),
+                    l,
+                    &[("Enter", save), ("Esc", l.t("取消", "Cancel"))],
+                    "",
+                );
+            }
+            Modal::Menu {
+                title,
+                items,
+                filter,
+                pos,
+            } => {
+                let indices = filtered(items, &filter.value);
+                let r = l.popup(f, area, title, 76, 21.min(items.len() as u16 + 5));
+                filter.draw(f, r, 0, l);
+                let n = r.height.saturating_sub(2) as usize;
+                let first = offset(*pos, indices.len(), n);
+                for (i, index) in indices.iter().enumerate().skip(first).take(n) {
+                    let y = (i - first + 1) as u16;
+                    self.choices.push((part(r, 0, y, r.width, 1), i));
+                    if i == *pos {
+                        line(f, r, y, l.selected())
+                    }
+                    cell(
+                        f,
+                        r,
+                        0,
+                        y,
+                        r.width,
+                        &items[*index].0,
+                        if i == *pos { l.selected() } else { l.panel() },
+                    );
+                }
+                hints(
+                    f,
+                    part(r, 0, r.height.saturating_sub(1), r.width, 1),
+                    l,
+                    &[
+                        ("Enter", l.t("选择", "Choose")),
+                        ("Esc", l.t("取消", "Cancel")),
+                    ],
+                    "",
+                );
+            }
+            Modal::Confirm {
+                title, lines, yes, ..
+            } => {
+                let r = l.popup(f, area, title, 86, 18);
+                for (i, txt) in lines
+                    .iter()
+                    .flat_map(|s| wrap(s, r.width))
+                    .take(r.height.saturating_sub(2) as usize)
+                    .enumerate()
+                {
+                    cell(f, r, 0, i as u16, r.width, &txt, l.panel());
+                }
+                let y = r.height.saturating_sub(1);
+                self.choices.push((part(r, 0, y, 10, 1), 0));
+                self.choices.push((part(r, 12, y, 24, 1), 1));
+                cell(
+                    f,
+                    r,
+                    0,
+                    y,
+                    10,
+                    l.t(" 取消 ", " Cancel "),
+                    if !*yes { l.badge() } else { l.panel() },
+                );
+                cell(
+                    f,
+                    r,
+                    12,
+                    y,
+                    r.width,
+                    &format!(" {title} "),
+                    if *yes { l.badge() } else { l.panel() },
+                );
+            }
+            Modal::NoteExit { pos, .. } => {
+                let r = l.popup(f, area, l.t("速记", "Note"), 40, 6);
+                for (i, name) in [
+                    l.t("继续编辑", "Continue editing"),
+                    l.t("保留草稿", "Keep draft"),
+                    l.t("放弃", "Discard"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    self.choices.push((part(r, 0, i as u16, r.width, 1), i));
+                    cell(
+                        f,
+                        r,
+                        0,
+                        i as u16,
+                        r.width,
+                        name,
+                        if i == *pos { l.selected() } else { l.panel() },
+                    );
+                }
+            }
+        }
+    }
+}
