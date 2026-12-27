@@ -59,6 +59,18 @@ pub(super) fn local(page: Page) -> bool {
     matches!(page, Page::Library | Page::Museum | Page::Review)
 }
 
+pub(super) fn preview(l: Look, file: &Value) -> &str {
+    let text = field(file, "snippet");
+    if !text.is_empty() {
+        return text;
+    }
+    match field(file, "extraction_state") {
+        "unsupported" | "unavailable" | "missing_extractor" => l.t("缺少提取器", "No extractor"),
+        "denied" | "restricted" => l.t("未授权读取正文", "Text unavailable"),
+        _ => l.t("仅文件名", "Name only"),
+    }
+}
+
 fn title(v: &Value) -> &str {
     field(v, "title")
 }

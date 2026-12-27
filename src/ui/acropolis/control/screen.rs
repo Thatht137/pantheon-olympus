@@ -232,7 +232,7 @@ impl Deck<'_> {
                 self.hold_log();
                 (self.view.scroll, self.display_lines().len())
             }
-            _ => (self.view.scroll, 10000),
+            _ => (self.view.scroll, usize::MAX),
         };
         self.monitor_select(z, old.saturating_add_signed(by).min(n.saturating_sub(1)))
     }

@@ -147,7 +147,7 @@ impl Deck<'_> {
             Zone::Nav if view.page != Page::Projects => self.nav = index,
             Zone::Main if view.page == Page::Projects => view.side = index,
             Zone::Side => view.scroll = index,
-            _ if view.page == Page::Detail => view.scroll = index,
+            _ if view.page == Page::Detail => view.body_scroll = index,
             _ => {
                 if view.pos != index {
                     view.pos = index;
@@ -183,8 +183,8 @@ impl Deck<'_> {
             Zone::Main if v.page == Page::Search && v.rows.is_empty() => {
                 (v.pos, self.empty_search().len())
             }
-            Zone::Side => (v.scroll, 10000),
-            _ if v.page == Page::Detail => (v.scroll, 10000),
+            Zone::Side => (v.scroll, usize::MAX),
+            _ if v.page == Page::Detail => (v.body_scroll, usize::MAX),
             _ => (v.pos, v.rows.len()),
         };
         self.select(zone, shift(index, step, count))

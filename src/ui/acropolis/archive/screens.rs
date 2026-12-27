@@ -135,6 +135,7 @@ impl Deck<'_> {
             .view
             .scroll
             .min(parts.len().saturating_sub(r.height as usize));
+        self.view.scroll = start;
         for (y, (text, style, op)) in parts
             .into_iter()
             .skip(start)
@@ -263,14 +264,7 @@ impl Deck<'_> {
                     field(d, "last_seen").into(),
                     String::new(),
                 ]);
-                let missing = match field(d, "extraction_state") {
-                    "unsupported" | "unavailable" | "missing_extractor" => {
-                        l.t("缺少提取器", "No extractor")
-                    }
-                    "denied" | "restricted" => l.t("未授权读取正文", "Text unavailable"),
-                    _ => l.t("仅文件名", "Name only"),
-                };
-                lines.extend(value(d, "snippet", missing).lines().map(str::to_owned));
+                lines.extend(preview(l, d).lines().map(str::to_owned));
                 if !field(d, "locator").is_empty() {
                     lines.push(field(d, "locator").into());
                 }

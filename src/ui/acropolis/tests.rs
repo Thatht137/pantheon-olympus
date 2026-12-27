@@ -121,6 +121,65 @@ fn home_rects_and_stable_context() {
 }
 
 #[test]
+fn windows_line_endings_keep_blank_lines_and_escape_single_controls() {
+    assert_eq!(wrap("甲\r\n\r\n乙\r\n", 12), ["甲", "", "乙", ""]);
+    assert_eq!(wrap("甲\n\n乙\n", 12), ["甲", "", "乙", ""]);
+    assert_eq!(wrap("甲\r乙", 12), [r"甲\r乙"]);
+    assert_eq!(wrap("", 12), [""]);
+}
+
+#[test]
+fn long_document_and_sources_scroll_independently_after_end() {
+    let db = fixture(0);
+    let mut deck = dashboard(&db);
+    let text = (1..=70)
+        .map(|n| format!("波形 {n:03}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let links = (1..=70)
+        .map(|n| json!({"title":format!("附件 {n:03}")}))
+        .collect::<Vec<_>>();
+    let file = json!({
+        "kind":"file","path":"fixture/样本.txt","title":"样本.txt",
+        "owner":"实验室","next_step":"核对采样率","snippet":text,"links":links
+    });
+    for (w, h) in SIZES {
+        deck.view = View::new(Page::Detail, vec![file.clone()]);
+        let first = render(&mut deck, w, h);
+        assert!(first.contains("波形 001") && !first.contains(r"\r"));
+        press(&mut deck, Key::End);
+        assert!(render(&mut deck, w, h).contains("波形 070"));
+        press(&mut deck, Key::Up);
+        let up = render(&mut deck, w, h);
+        assert!(up.contains("波形 069") && !up.contains("波形 070"));
+        let top = deck.view.body_scroll;
+        press(&mut deck, Key::Char('3'));
+        assert!(render(&mut deck, w, h).contains("核对采样率"));
+        press(&mut deck, Key::End);
+        let last = render(&mut deck, w, h);
+        assert!(last.contains("附件 070") && last.contains("波形 069"));
+        press(&mut deck, Key::Up);
+        let up = render(&mut deck, w, h);
+        assert!(up.contains("附件 069") && !up.contains("附件 070"));
+        assert_eq!(deck.view.body_scroll, top);
+        snapshot(&format!("source-{w}x{h}"), &up);
+    }
+}
+
+#[test]
+fn unlinked_notes_do_not_offer_a_project() -> Result<()> {
+    let db = fixture(1);
+    let id = ws::capture(&db, "自己记的一句话", "", "")?;
+    assert!(ws::capture_source(&db, &id)?.is_none());
+    let mut deck = dashboard(&db);
+    deck.detail(&id)?;
+    press(&mut deck, Key::Char('3'));
+    press(&mut deck, Key::Enter);
+    assert_eq!(deck.id(), id);
+    Ok(())
+}
+
+#[test]
 fn real_files_note_search_back_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("回声测试");
@@ -155,6 +214,15 @@ fn real_files_note_search_back_restart() {
     input(&mut deck, "双峰");
     assert_eq!(deck.id(), note_id);
     press(&mut deck, Key::Enter);
+    let detail = render(&mut deck, 136, 31);
+    assert!(detail.contains("03.txt") && detail.contains("回声测试"));
+    press(&mut deck, Key::Char('3'));
+    press(&mut deck, Key::Enter);
+    assert_eq!(deck.id(), project["id"]);
+    assert_eq!(deck.doc().unwrap()["title"], "03.txt");
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.id(), note_id);
+    assert_eq!(deck.view.zone, Zone::Side);
     press(&mut deck, Key::Esc);
     assert_eq!(deck.view.query, "双峰");
     press(&mut deck, Key::Esc);

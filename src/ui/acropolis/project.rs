@@ -324,19 +324,20 @@ impl Deck<'_> {
         }
     }
 
-    pub(super) fn lines(&self, f: &mut Frame, r: Rect, lines: &[String]) {
+    pub(super) fn lines(&mut self, f: &mut Frame, r: Rect, lines: &[String]) {
+        self.view.scroll = self.text_rows(f, r, lines, self.view.scroll);
+    }
+
+    fn text_rows(&self, f: &mut Frame, r: Rect, lines: &[String], scroll: usize) -> usize {
         if r.is_empty() {
-            return;
+            return scroll;
         }
         let l = self.old.look;
         let lines = lines
             .iter()
             .flat_map(|s| wrap(s, r.width))
             .collect::<Vec<_>>();
-        let top = self
-            .view
-            .scroll
-            .min(lines.len().saturating_sub(r.height as usize));
+        let top = scroll.min(lines.len().saturating_sub(r.height as usize));
         for (i, text) in lines.iter().skip(top).take(r.height as usize).enumerate() {
             cell(
                 f,
@@ -348,6 +349,45 @@ impl Deck<'_> {
                 if i == 0 { l.gold() } else { l.panel() },
             )
         }
+        top
+    }
+
+    fn file_sections(&self, row: &Value) -> (Vec<String>, Vec<String>) {
+        let l = self.old.look;
+        let path = field(row, "path");
+        let name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_else(|| field(row, "title"));
+        let body = vec![
+            name.to_owned(),
+            String::new(),
+            archive::preview(l, row).to_owned(),
+        ];
+        let mut sources: Vec<String> = Vec::new();
+        for key in ["owner", "next_step", "summary", "locator", "evidence_hit"] {
+            let text = field(row, key);
+            if !text.is_empty() && text != name && !sources.iter().any(|s| s == text) {
+                sources.push(text.to_owned());
+            }
+        }
+        if !sources.is_empty() {
+            sources.push(String::new());
+        }
+        sources.push(path.to_owned());
+        for file in array(row, "files") {
+            let other = field(file, "path");
+            if !other.is_empty() && other != path {
+                sources.push(other.to_owned());
+            }
+        }
+        for link in array(row, "links") {
+            let label = field(link, "title");
+            if !label.is_empty() && label != field(row, "owner") {
+                sources.push(label.to_owned());
+            }
+        }
+        (body, sources)
     }
 
     pub(super) fn record_lines(&self, r: &Value) -> Vec<String> {
@@ -406,6 +446,10 @@ impl Deck<'_> {
         let l = self.old.look;
         self.navigation(f, g.nav);
         let detail = self.view.page == Page::Detail;
+        let row = self.current();
+        let (body, sources) = (detail && row["kind"] == "file" && !field(row, "path").is_empty())
+            .then(|| self.file_sections(row))
+            .unzip();
         let label = if self.view.files_only {
             l.t("文件", "Files")
         } else {
@@ -424,7 +468,8 @@ impl Deck<'_> {
             };
             let r = l.box_in(f, g.main, &title, self.view.zone == Zone::Main);
             if detail {
-                self.lines(f, r, &self.record_lines(self.current()));
+                let content = body.unwrap_or_else(|| self.record_lines(self.current()));
+                self.view.body_scroll = self.text_rows(f, r, &content, self.view.body_scroll);
             } else {
                 let total = self.view.rows.len();
                 if total == 0 {
@@ -499,8 +544,16 @@ impl Deck<'_> {
             } else {
                 &self.view.detail
             };
-            let lines = if detail {
+            let lines = if let Some(sources) = sources {
+                sources
+            } else if detail {
                 let mut labels = vec![];
+                for key in ["title", "anchor"] {
+                    let text = field(&value["note_source"], key);
+                    if !text.is_empty() {
+                        labels.push(text.to_owned());
+                    }
+                }
                 for item in array(value, "neighbors") {
                     labels.push(format!(
                         "{}  {}",

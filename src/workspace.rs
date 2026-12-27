@@ -325,6 +325,16 @@ pub fn capture(db: &Connection, text: &str, source: &str, anchor: &str) -> Resul
     Ok(id.to_owned())
 }
 
+pub fn capture_source(db: &Connection, note: &str) -> Result<Option<Value>> {
+    Ok(rows(
+        db,
+        "SELECT r.id,r.kind,r.title,c.anchor FROM captures c LEFT JOIN records r ON c.source_id=r.id
+         WHERE c.record_id=? AND (r.id IS NOT NULL OR c.anchor!='')",
+        [note],
+    )?
+    .pop())
+}
+
 pub fn undo_note(db: &Connection, id: &str) -> Result<()> {
     ensure!(!db::is_demo(db), "演示只读");
     let tx = db.unchecked_transaction()?;

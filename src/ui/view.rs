@@ -87,7 +87,8 @@ pub(super) fn wrap(text: &str, width: u16) -> Vec<String> {
         return vec![];
     }
     let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
+    let last = (text.is_empty() || text.ends_with('\n')).then_some("");
+    for paragraph in text.lines().chain(last) {
         let mut line = String::new();
         let mut used = 0;
         let width = usize::from(width);

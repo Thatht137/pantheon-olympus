@@ -22,6 +22,7 @@ fn terms(a: Action) -> &'static str {
     match a {
         Action::Page(p) | Action::Lens(p) => p.name(Look::new(false, false)),
         Action::Note => "速记 quick note capture",
+        Action::NoteSource => "回到速记来源 note source origin",
         Action::Prompt(Prompt::Query) => "全库查找 搜索 search workspace find",
         Action::Prompt(Prompt::Next) => "记录停点 next step",
         Action::Prompt(Prompt::Goal) => "编辑目标 set goal",
@@ -395,6 +396,12 @@ impl Deck<'_> {
                     ));
                 }
             }
+        }
+        if self.current()["note_source"]["id"].is_string() {
+            items.push((
+                l.t("回到速记来源", "Return to note source").into(),
+                Action::NoteSource,
+            ));
         }
         if self.old.featured.is_some() {
             items.push((

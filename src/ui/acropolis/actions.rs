@@ -124,6 +124,16 @@ impl Deck<'_> {
                 self.refresh()?;
             }
             Action::LastNote => self.detail(&self.last_note.clone())?,
+            Action::NoteSource => {
+                let origin = ws::capture_source(db, &id)?.context("没有速记来源")?;
+                let key = field(&origin, "id");
+                ensure!(!key.is_empty(), "来源档案已失联");
+                if origin["kind"] == "project" {
+                    self.resume_project(key, field(&origin, "anchor"))?;
+                } else {
+                    self.detail(key)?;
+                }
+            }
             Action::Pin => {
                 let pinned = self.current()["pinned"] == 1;
                 ws::configure(db, &id, "pinned", if pinned { "0" } else { "1" })?;
@@ -352,6 +362,27 @@ impl Deck<'_> {
         self.load_docs(true)
     }
 
+    fn resume_project(&mut self, id: &str, path: &str) -> Result<()> {
+        self.project_page(id)?;
+        ensure!(self.id() == id, "项目已变化");
+        if !path.is_empty() {
+            self.view.docs = ws::docs(self.old.db, id, path)?;
+            if let Some(i) = self.view.docs.iter().position(|d| d["path"] == path) {
+                self.view.side = project::BUTTONS + i;
+            } else {
+                self.view.side = 0;
+                self.old.sheet(
+                    self.old.look.t("上次位置", "Last location"),
+                    vec![path.into()],
+                    None,
+                    None,
+                );
+                return Ok(());
+            }
+        }
+        ws::remember(self.old.db, id, "project", "", "resume")
+    }
+
     pub(super) fn navigate(&mut self, page: Page) -> Result<()> {
         self.legacy = false;
         self.old.desk = None;
@@ -386,7 +417,11 @@ impl Deck<'_> {
         let r = if id.starts_with("item:") || id.starts_with("draft:") {
             self.current().clone()
         } else {
-            catalog::get_record(self.old.db, id)?
+            let mut row = catalog::get_record(self.old.db, id)?;
+            if let Some(source) = ws::capture_source(self.old.db, id)? {
+                row["note_source"] = source;
+            }
+            row
         };
         if !id.starts_with("item:") {
             ws::remember(self.old.db, id, field(&r, "kind"), "", "OPEN")?;
@@ -495,25 +530,12 @@ impl Deck<'_> {
                     return Ok(());
                 }
                 if item["kind"] == "project" {
-                    let path = field(item, "anchor").to_owned();
-                    let file = matches!(field(item, "source"), "OPEN" | "EDIT") && !path.is_empty();
-                    self.project_page(&id)?;
-                    ensure!(self.id() == id, "项目已变化");
-                    if file {
-                        self.view.docs = ws::docs(self.old.db, &id, &path)?;
-                        if let Some(i) = self.view.docs.iter().position(|d| d["path"] == path) {
-                            self.view.side = project::BUTTONS + i;
-                        } else {
-                            self.old.sheet(
-                                self.old.look.t("上次位置", "Last location"),
-                                vec![path],
-                                None,
-                                None,
-                            );
-                            return Ok(());
-                        }
-                    }
-                    return ws::remember(self.old.db, &id, "project", "", "resume");
+                    let path = if matches!(field(item, "source"), "OPEN" | "EDIT") {
+                        field(item, "anchor").to_owned()
+                    } else {
+                        String::new()
+                    };
+                    return self.resume_project(&id, &path);
                 }
                 if item["source"] == "UNDO"
                     && !self
@@ -573,6 +595,9 @@ impl Deck<'_> {
             };
         }
         if self.view.page == Page::Detail {
+            if self.view.zone == Zone::Side && self.current()["note_source"]["id"].is_string() {
+                return self.direct(Action::NoteSource);
+            }
             self.view.zone = Zone::Side;
             return Ok(());
         }
