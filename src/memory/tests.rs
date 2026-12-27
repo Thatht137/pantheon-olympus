@@ -70,6 +70,37 @@ fn old_failure_new_instrument_and_pause_survive() -> Result<()> {
 }
 
 #[test]
+fn instructions_and_questions_are_not_inventory() -> Result<()> {
+    let (db, dir, id) = lab()?;
+    let root = dir.path().join("实验室");
+    fs::write(
+        root.join("复测步骤.md"),
+        "# 复测\n2. 核对示波器型号和带宽。\n示波器 1 台到货了吗？\n采购需求 示波器 1 台\n",
+    )?;
+    fs::write(root.join("旧清单.txt"), "设备清单\n示波器 0 台")?;
+    files::scan(&db, &AtomicBool::new(false), |_| {})?;
+    assert_eq!(clues(&db, Some(&id))?.len(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM revisit_clues", [], |r| r
+            .get::<_, usize>(0))?,
+        1
+    );
+    db.execute(
+        "UPDATE revisit_clues SET excerpt='核对示波器型号和带宽。'",
+        [],
+    )?;
+    assert!(!ws::events(&db)?.iter().any(|v| v["source"] == "REVISIT"));
+    refresh(&db, &id)?;
+    let list = clues(&db, Some(&id))?;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["excerpt"], "示波器 1 台");
+    fs::write(root.join("实验台.txt"), "设备清单\n示波器\n")?;
+    files::scan(&db, &AtomicBool::new(false), |_| {})?;
+    assert_eq!(clues(&db, Some(&id))?.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn dismissal_later_and_material_versions() -> Result<()> {
     let (db, dir, id) = lab()?;
     let old = clues(&db, None)?.pop().unwrap();

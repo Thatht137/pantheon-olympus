@@ -267,6 +267,30 @@ impl Drop for Lookup {
     }
 }
 
+struct GitJob {
+    worker: JoinHandle<Result<Value>>,
+    updates: std::sync::mpsc::Receiver<Value>,
+}
+
+fn merge_git(rows: &mut Vec<Value>, row: Value) -> bool {
+    if let Some(old) = rows
+        .iter_mut()
+        .find(|r| r["project_id"] == row["project_id"] && r["path"] == row["path"])
+    {
+        if row["state"] == "head"
+            && old["state"] == "ready"
+            && old["branch"] == row["branch"]
+            && old["commit"] == row["commit"]
+        {
+            return false;
+        }
+        *old = row;
+    } else {
+        rows.push(row);
+    }
+    true
+}
+
 struct Deck<'a> {
     old: App<'a>,
     view: View,
@@ -278,7 +302,7 @@ struct Deck<'a> {
     control: control::Control,
     observer: Option<crate::memory::Background>,
     git: Value,
-    git_job: Option<JoinHandle<Result<Value>>>,
+    git_job: Option<GitJob>,
     stop: Arc<AtomicBool>,
     hits: Vec<(Rect, Hit)>,
     choices: Vec<(Rect, usize)>,
@@ -394,10 +418,12 @@ impl<'a> Deck<'a> {
         }
         let work = self.old.name.to_owned();
         let stop = self.stop.clone();
-        self.git_job = Some(thread::spawn(move || {
+        let (tx, updates) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
             let db = db::open(&work, false)?;
-            monitor::approved_repositories(&db, &stop)
-        }));
+            monitor::approved_repositories(&db, &stop, Some(&tx))
+        });
+        self.git_job = Some(GitJob { worker, updates });
         Ok(())
     }
     fn hit(&mut self, r: Rect, hit: Hit) {
@@ -502,11 +528,23 @@ impl<'a> Deck<'a> {
                 self.observer = None;
             }
         }
-        if self.git_job.as_ref().is_some_and(|t| t.is_finished()) {
+        if let Some(job) = &self.git_job {
+            if let Some(rows) = self.git.get_mut("rows").and_then(Value::as_array_mut) {
+                for row in job.updates.try_iter() {
+                    changed |= merge_git(rows, row);
+                }
+            }
+        }
+        if self
+            .git_job
+            .as_ref()
+            .is_some_and(|t| t.worker.is_finished())
+        {
             let fresh = self
                 .git_job
                 .take()
                 .unwrap()
+                .worker
                 .join()
                 .map_err(|_| anyhow::anyhow!("读取 Git 中断"))??;
             monitor::remember_repositories(self.old.db, &fresh)?;

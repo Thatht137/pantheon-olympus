@@ -504,11 +504,19 @@ impl Deck<'_> {
                     if on {
                         line(f, r, y, style)
                     }
-                    let title = format!(
-                        "{}  {}",
-                        super::super::view::label(l, field(row, "kind")),
-                        field(row, "title")
-                    );
+                    let (kind, year) = if row["case"] == 1 {
+                        (l.t("材料", "Material"), field(row, "source_year"))
+                    } else {
+                        (
+                            super::super::view::label(l, field(row, "kind")),
+                            field(row, "event_year"),
+                        )
+                    };
+                    let title = [kind, year, field(row, "title")]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("  ");
                     cell(f, r, 0, y, r.width, &title, style);
                     let hint = ["evidence_hit", "snippet", "path", "summary"]
                         .into_iter()
@@ -565,12 +573,24 @@ impl Deck<'_> {
                     labels.push(format!(
                         "{}  {}",
                         field(event, "date_value"),
-                        field(event, "kind")
+                        super::super::view::label(l, field(event, "kind"))
                     ));
                 }
                 labels
             } else {
-                self.record_lines(value)
+                let mut lines = self.record_lines(value);
+                if value["kind"] == "award" && self.current()["case"] != 1 {
+                    let summary = std::iter::once(field(self.current(), "event_year"))
+                        .chain(array(value, "aliases").iter().filter_map(Value::as_str))
+                        .filter(|v| !v.is_empty())
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join("  ");
+                    if !summary.is_empty() {
+                        lines.insert(1, summary);
+                    }
+                }
+                lines
             };
             self.lines(f, r, &lines);
             if !self.view.rows.is_empty() {

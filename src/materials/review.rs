@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn proposals(db: &Connection, all: bool) -> Result<Vec<Value>> {
     rows(db,"SELECT g.id,1 AS 'case',g.title,g.kind,g.snippet,g.locator,g.locator AS reason,g.source,g.subject,
         g.fingerprint,g.rule,g.state,g.created,
+        (SELECT proposed FROM material_fields WHERE group_id=g.id AND field='year') AS source_year,
         (SELECT group_concat(r.title,'  ') FROM material_files a JOIN records r ON a.file_id=r.id WHERE a.group_id=g.id) AS files,
         (SELECT count(*) FROM material_files a JOIN locations l ON l.file_id=a.file_id
           WHERE a.group_id=g.id AND l.state='available') AS originals,

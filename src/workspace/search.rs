@@ -176,6 +176,10 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
     }
     let p = first.unwrap_or_else(|| "NULL".to_owned());
     let query=format!("SELECT r.id,r.kind,r.title,r.status,r.number,r.summary,
+          CASE WHEN r.kind='award' THEN (SELECT group_concat(y,' / ') FROM (
+              SELECT DISTINCT substr(e.date_value,1,4) AS y FROM events e
+              WHERE e.record_id=r.id AND e.kind='award' AND e.date_value IS NOT NULL ORDER BY y DESC
+          )) END AS event_year,
           coalesce((SELECT count(*) FROM inventory_refs a WHERE a.record_id=r.id),0) AS originals,
           CASE WHEN r.number IS NOT NULL AND (printf('%02d',r.number)={p} OR cast(r.number AS TEXT)={p}) THEN 0
           WHEN lower(r.title)={p} THEN 1

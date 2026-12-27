@@ -459,12 +459,21 @@ pub fn repositories(db: &Connection) -> Result<Value> {
 }
 
 pub fn repositories_until(db: &Connection, stop: &AtomicBool) -> Result<Value> {
-    list(db, stop, false)
+    list(db, stop, false, None)
 }
-pub fn approved_repositories(db: &Connection, stop: &AtomicBool) -> Result<Value> {
-    list(db, stop, true)
+pub fn approved_repositories(
+    db: &Connection,
+    stop: &AtomicBool,
+    progress: Option<&std::sync::mpsc::Sender<Value>>,
+) -> Result<Value> {
+    list(db, stop, true, progress)
 }
-fn list(db: &Connection, stop: &AtomicBool, approved: bool) -> Result<Value> {
+fn list(
+    db: &Connection,
+    stop: &AtomicBool,
+    approved: bool,
+    progress: Option<&std::sync::mpsc::Sender<Value>>,
+) -> Result<Value> {
     ensure!(!stop.load(Ordering::Relaxed), "已取消");
     if crate::db::is_demo(db) {
         return Ok(json!({
@@ -498,6 +507,20 @@ fn list(db: &Connection, stop: &AtomicBool, approved: bool) -> Result<Value> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut rows = Vec::new();
     if !repositories.is_empty() {
+        // 先给出已授权工作树的分支，状态命令完成前不显示变更数。
+        if let Some(tx) = progress {
+            for repo in &repositories {
+                ensure!(!stop.load(Ordering::Relaxed), "已取消");
+                if let Ok(Head { branch, commit }) = head(&repo.path.join(".git")) {
+                    let mut detail = vec![format!("分支 {branch}")];
+                    if let Some(id) = &commit {
+                        detail.push(format!("最近提交 {}", &id[..12]));
+                    }
+                    let _ = tx.send(json!({"project_id":repo.project_id, "path":repo.path,
+                        "state":"head","branch":branch,"commit":commit,"detail":detail}));
+                }
+            }
+        }
         let roots = db
             .prepare("SELECT path FROM roots UNION SELECT path FROM project_paths")?
             .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
@@ -524,6 +547,9 @@ fn list(db: &Connection, stop: &AtomicBool, approved: bool) -> Result<Value> {
             row["path"] = json!(repo.path);
             if let Some(detail) = row["detail"].as_array_mut() {
                 detail.push(json!(repo.path));
+            }
+            if let Some(tx) = progress {
+                let _ = tx.send(row.clone());
             }
             rows.push(row);
         }

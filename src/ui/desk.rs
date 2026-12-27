@@ -81,7 +81,7 @@ impl Page {
         stop: &AtomicBool,
     ) -> Result<Value> {
         match self {
-            Self::Git => monitor::approved_repositories(db, stop),
+            Self::Git => monitor::approved_repositories(db, stop, None),
             Self::Revisit => journal::revisit(db, query),
             Self::Yearbook => journal::yearbook(db, year),
             Self::Prometheus => prometheus::browse(db, db::snapshot_path(db)?.as_deref(), query),

@@ -98,6 +98,78 @@ fn measured(rest: &str) -> Option<f64> {
     (number.is_finite() && number > 0.0).then_some(number * scale)
 }
 
+fn inventory(source: &str, header: &str) -> bool {
+    [source, header].iter().any(|title| {
+        let title = title.chars().take(128).collect::<String>().to_lowercase();
+        [
+            "设备清单",
+            "仪器清单",
+            "设备台账",
+            "入库单",
+            "equipment list",
+            "inventory",
+        ]
+        .iter()
+        .any(|name| title.contains(name))
+    })
+}
+
+// 步骤、问题和采购意向都不能证明设备已到。
+fn observed(line: &str, listed: bool) -> bool {
+    let data = line.to_lowercase();
+    if data.contains(['?', '？'])
+        || [
+            "核对",
+            "是否",
+            "计划",
+            "拟购",
+            "需要",
+            "待购",
+            "尚未",
+            "没有",
+            "申请",
+            "需求",
+            "待采购",
+            "未入库",
+            "not available",
+            "unavailable",
+            "need to",
+            "check the",
+        ]
+        .iter()
+        .any(|word| data.contains(word))
+    {
+        return false;
+    }
+    if let Some((before, _)) = data.split_once('台') {
+        let digits = before
+            .trim_end()
+            .rsplit(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or_default();
+        if let Ok(n) = digits.parse::<usize>() {
+            return n > 0;
+        }
+    }
+    listed
+        || [
+            "已到",
+            "到货",
+            "入库",
+            "已购",
+            "在用",
+            "配有",
+            "现有",
+            "新增",
+            "一台",
+            "两台",
+            "available",
+            "received",
+        ]
+        .iter()
+        .any(|word| data.contains(word))
+}
+
 fn assess(condition: &str, required: &str, line: &str) -> Option<String> {
     let need = condition.to_lowercase();
     let data = line.to_lowercase();
@@ -177,6 +249,7 @@ fn match_lines(
     body: &str,
 ) -> Result<()> {
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let listed = inventory(&file_name, body.lines().next().unwrap_or_default());
     let version = format!("{:x}", Sha256::digest(body.as_bytes()));
     for q in questions {
         let condition = field(q, "condition");
@@ -188,9 +261,15 @@ fn match_lines(
             let Some(reason) = assess(condition, field(q, "required"), line) else {
                 continue;
             };
+            if !observed(line, listed) {
+                continue;
+            }
             let locator = format!("{file_name} 第 {} 行", i + 1);
-            db.execute("INSERT OR IGNORE INTO revisit_clues(id,question,condition,file_id,version,locator,excerpt,assessment)
-                VALUES(?,?,?,?,?,?,?,?)",params![Uuid::new_v4().to_string(),field(q,"id"),condition,file,version,locator,line,reason])?;
+            db.execute("INSERT INTO revisit_clues(id,question,condition,file_id,version,locator,excerpt,assessment)
+                VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(question,condition,file_id,version) DO UPDATE
+                SET locator=excluded.locator,excerpt=excluded.excerpt,assessment=excluded.assessment
+                WHERE revisit_clues.state='pending' AND revisit_clues.excerpt!=excluded.excerpt",params![Uuid::new_v4().to_string(),field(q,"id"),condition,file,version,locator,line,reason])?;
             break;
         }
     }
@@ -219,14 +298,33 @@ pub fn refresh(db: &Connection, id: &str) -> Result<usize> {
 }
 
 pub fn clues(db: &Connection, question: Option<&str>) -> Result<Vec<Value>> {
-    rows(db,"SELECT c.id,c.question,c.condition,c.file_id,c.version,c.locator,c.excerpt,c.assessment,c.created,r.title,
+    let mut records=rows(db,"SELECT c.id,c.question,c.condition,c.file_id,c.version,c.locator,c.excerpt,c.assessment,c.created,r.title,
+      substr(f.body,1,128) AS header,
       (SELECT l.path FROM locations l WHERE l.file_id=c.file_id AND l.state='available' ORDER BY l.path LIMIT 1) AS path
       FROM revisit_clues c JOIN records r ON r.id=c.question
       JOIN files f ON f.id=c.file_id
       WHERE (?1 IS NULL OR c.question=?1) AND r.status='paused' AND f.extraction_state='indexed' AND length(f.body)>0
         AND (c.state='pending' OR (c.state='deferred' AND c.revisit_after<=unixepoch()))
         AND EXISTS(SELECT 1 FROM locations l WHERE l.file_id=c.file_id AND l.state='available')
-        ORDER BY c.rowid DESC",[question])
+        ORDER BY c.rowid DESC",[question])?;
+    records.retain_mut(|row| {
+        let header = row
+            .as_object_mut()
+            .unwrap()
+            .remove("header")
+            .unwrap_or_default();
+        let listed = inventory(
+            field(row, "locator"),
+            header
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or_default(),
+        );
+        observed(field(row, "excerpt"), listed)
+    });
+    Ok(records)
 }
 
 pub(super) fn verified_clue(db: &Connection, question: &str, clue: &str) -> Result<Value> {

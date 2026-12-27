@@ -4,7 +4,7 @@
 <h1 align="center">Olympus</h1>
 <p align="center">
   <b>P.A.N.T.H.E.O.N.　/　Project 00</b><br>
-  个人项目与研究档案的离线工作台　<code>2.0.0-rc.3</code><br>
+  个人项目与研究档案的离线工作台　<code>2.0.0-rc.4</code><br>
   <sub>A local-first terminal workspace for projects, experiments and the files behind them.</sub>
 </p>
 <p align="center">

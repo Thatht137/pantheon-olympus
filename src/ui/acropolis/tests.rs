@@ -319,6 +319,32 @@ fn confirm_choice(deck: &mut Deck, mouse: bool) {
 }
 
 #[test]
+fn search_separates_editions_and_proposed_materials() -> Result<()> {
+    let (db, _files, id, _) = crate::materials::tests::file_batch()?;
+    let mut deck = dashboard(&db);
+    deck.find("星桥挑战赛".into(), false)?;
+    for (w, h) in SIZES {
+        let screen = render(&mut deck, w, h);
+        assert!(screen.contains("奖项  2024  星桥挑战赛"));
+        assert!(screen.contains("奖项  2025  星桥挑战赛"));
+        assert!(screen.contains("材料  2025  星桥挑战赛"));
+        snapshot(&format!("search-editions-{w}x{h}"), &screen);
+    }
+    deck.find("SB25".into(), false)?;
+    assert_eq!(deck.id(), id);
+    let screen = render(&mut deck, 136, 31);
+    assert!(screen.contains("2025  SB25"));
+    let old = ws::find(&db, "type:award year:2024", false)?;
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0]["event_year"], "2024");
+    let new = ws::find(&db, "type:award year:2025", false)?;
+    assert_eq!(new.len(), 2);
+    assert_eq!(new[1]["source_year"], "2025");
+    assert_eq!(ws::stats(&db)?[3], 0);
+    Ok(())
+}
+
+#[test]
 fn certificates_search_review_return_export_undo() -> Result<()> {
     use archive::Op;
     for mouse in [false, true] {
@@ -967,6 +993,47 @@ fn file_desk_has_a_quiet_footer_and_captures_the_selected_path() -> Result<()> {
 }
 
 #[test]
+fn git_heads_arrive_before_status_and_never_report_clean() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = Connection::open(temp.path().join("synthetic.sqlite"))?;
+    db::migrate(&db)?;
+    db.execute("INSERT INTO settings VALUES('mode','local')", [])?;
+    for id in ["allowed", "private"] {
+        let path = temp.path().join(id);
+        fs::create_dir_all(path.join(".git/refs/heads"))?;
+        fs::write(path.join(".git/HEAD"), format!("ref: refs/heads/{id}\n"))?;
+        db.execute(
+            "INSERT INTO records(id,kind,title) VALUES(?1,'project',?1)",
+            [id],
+        )?;
+        db.execute(
+            "INSERT INTO project_paths VALUES(?1,?2,1)",
+            [id, path.to_str().unwrap()],
+        )?;
+    }
+    ws::configure(&db, "allowed", "git_enabled", "1")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let snapshot = monitor::approved_repositories(&db, &AtomicBool::new(false), Some(&tx))?;
+    let mut rows = Vec::new();
+    let head = rx.try_recv()?;
+    assert_eq!(head["branch"], "allowed");
+    assert!(head["modified"].is_null());
+    assert!(merge_git(&mut rows, head.clone()));
+    let mut prior = head.clone();
+    prior["state"] = json!("ready");
+    prior["cached"] = json!(true);
+    prior["untracked"] = json!(2);
+    assert!(merge_git(&mut rows, prior));
+    assert!(!merge_git(&mut rows, head));
+    assert_eq!(rows[0]["untracked"], 2);
+    assert!(merge_git(&mut rows, rx.try_recv()?));
+    assert_eq!(rows[0]["state"], "unavailable");
+    assert!(rx.try_recv().is_err());
+    assert_eq!(snapshot["rows"], json!(rows));
+    Ok(())
+}
+
+#[test]
 fn git_snapshots_need_current_permission_and_device_path() -> Result<()> {
     let db = fixture(2);
     db.execute("INSERT INTO project_paths VALUES('proj0','fixture',1)", [])?;
@@ -983,7 +1050,7 @@ fn git_snapshots_need_current_permission_and_device_path() -> Result<()> {
     monitor::remember_repositories(&db, &snap)?;
     assert!(!db.prepare("SELECT 1 FROM git_snapshot")?.exists([])?);
     assert!(
-        monitor::approved_repositories(&db, &AtomicBool::new(false))?["rows"]
+        monitor::approved_repositories(&db, &AtomicBool::new(false), None)?["rows"]
             .as_array()
             .unwrap()
             .is_empty()

@@ -222,17 +222,16 @@ pub fn matches(db: &Connection, words: &str) -> Result<Vec<Value>> {
             return false;
         }
         let text = format!(
-            "{} {} {} {}",
+            "{} {} {}",
             field(r, "title"),
             field(r, "snippet"),
-            field(r, "files"),
-            field(r, "subject")
+            field(r, "files")
         )
         .to_lowercase();
         words.split_whitespace().all(|s| match s {
             "国奖" => text.contains("国家级") || text.contains("全国") || text.contains(s),
             "type:award" => true,
-            s if s.starts_with("year:") => text.contains(&s[5..]),
+            s if s.starts_with("year:") && ws::condition(s) => field(r, "source_year") == &s[5..],
             _ => text.contains(&s.to_lowercase()),
         })
     });
