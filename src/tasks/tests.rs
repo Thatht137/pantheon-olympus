@@ -55,6 +55,15 @@ fn synthetic_workload() {
     }
 }
 fn wait_until(runner: &mut Runner, db: &Connection, test: impl Fn(&Runner) -> bool) -> Result<()> {
+    let launch = Instant::now();
+    while runner.starting().next().is_some() {
+        ensure!(
+            launch.elapsed() < Duration::from_secs(180),
+            "系统未完成启动"
+        );
+        runner.poll(db)?;
+        thread::sleep(Duration::from_millis(20))
+    }
     let start = Instant::now();
     loop {
         runner.poll(db)?;
@@ -90,11 +99,23 @@ fn config_and_launch_are_separate() -> Result<()> {
     assert!(runner.launch(&db, &p, false, false).is_err());
     assert!(!received.exists());
     let id = runner.launch(&db, &p, true, true)?;
+    assert_eq!(runner.launching(), 1);
+    assert_eq!(history(&db)?[0]["state"], "starting");
+    assert!(runner.stop(&db, &id, false).is_err());
     assert!(runner.launch(&db, &p, true, false).is_err());
+    ws::remember(&db, &p.spec.project, "file", "next.txt", "OPEN")?;
     wait_until(&mut runner, &db, |r| {
         r.busy() == 0 && tail(r).contains("OLY-RUN-READY")
     })?;
     assert_eq!(runner.get(&id).unwrap().state, "finished");
+    assert_eq!(
+        db.query_row(
+            "SELECT last_action FROM work_context WHERE object_id=?",
+            [&p.spec.project],
+            |r| r.get::<_, String>(0)
+        )?,
+        "OPEN"
+    );
     assert!(tail(&runner).contains("[已遮盖]"));
     assert!(!tail(&runner).contains("only-synthetic"));
     assert_eq!(fs::read(received)?, b"one");
@@ -110,6 +131,31 @@ fn config_and_launch_are_separate() -> Result<()> {
     assert!(!preview(&db, &edited)?.trusted);
     revoke(&db, &edited, true)?;
     assert!(definitions(&db, &edited.project)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn failed_start_releases_task_without_trust() -> Result<()> {
+    let (db, _temp, s) = fixture()?;
+    let saved = save(&db, &review(&db, &s)?)?;
+    let plan = preview(&db, &saved)?;
+    db.execute("INSERT INTO task_runs(id,task,project,device,name,state,identity) VALUES('failed-start',?,?,?,?,'starting',?)",
+        params![saved.id,saved.project,plan.device,saved.name,plan.identity])?;
+    let mut runner = Runner::default();
+    runner.pending.push(Opening {
+        request: Request::Task {
+            id: "failed-start".into(),
+            plan: Box::new(plan),
+            lease: None,
+            remember: true,
+        },
+        touched: last_touch(&db)?,
+        worker: thread::spawn(|| anyhow::bail!("启动失败")),
+    });
+    assert!(wait_until(&mut runner, &db, |r| r.busy() == 0).is_err());
+    assert_eq!(runner.busy(), 0);
+    assert_eq!(history(&db)?[0]["state"], "failed");
+    assert!(!preview(&db, &saved)?.trusted);
     Ok(())
 }
 
@@ -222,11 +268,13 @@ fn device_root_stays_explicit_and_leased() -> Result<()> {
     fs::write(first.join("gentle"), "only self")?;
     let id = r.launch(&db, &initial, true, true)?;
     recover(&other)?;
-    assert_eq!(history(&other)?[0]["state"], "running");
+    assert_eq!(history(&other)?[0]["state"], "starting");
     assert!(Runner::default()
         .launch(&other, &preview(&other, &saved)?, true, false)
         .is_err());
     wait_until(&mut r, &db, |r| tail(r).contains("OLY-RUN-READY"))?;
+    recover(&other)?;
+    assert_eq!(history(&other)?[0]["state"], "running");
     r.stop(&db, &id, false)?;
     wait_until(&mut r, &db, |r| r.busy() == 0)?;
     let auth = preview(&db, &saved)?;

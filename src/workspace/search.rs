@@ -67,12 +67,12 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
             r["title"] = json!(name);
         }
         if !db::is_demo(db) {
-            let page = files::inventory::list(db, q, 0, 300)?;
+            let page = files::inventory::first_matches(db, q, 300)?;
             let seen = out
                 .iter()
                 .map(|r| r["path"].clone())
                 .collect::<std::collections::HashSet<_>>();
-            for mut file in page["rows"].as_array().cloned().unwrap_or_default() {
+            for mut file in page {
                 if seen.contains(&file["path"]) {
                     continue;
                 }

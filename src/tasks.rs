@@ -257,16 +257,6 @@ fn approved(
     Ok(hold)
 }
 
-fn record_trust(db: &Connection, plan: &Preview, remember: bool) -> Result<()> {
-    if remember {
-        db.execute(
-            "INSERT OR REPLACE INTO task_trust(task,identity) VALUES(?,?)",
-            [&plan.spec.id, &plan.identity],
-        )?;
-    }
-    Ok(())
-}
-
 pub struct Run {
     pub id: String,
     pub project: String,
@@ -341,13 +331,84 @@ impl Run {
     }
 }
 
+type Launched = Option<(Child, Tail)>;
+
+enum Request {
+    Task {
+        id: String,
+        plan: Box<Preview>,
+        lease: Option<File>,
+        remember: bool,
+    },
+    File {
+        project: String,
+        path: String,
+        action: &'static str,
+    },
+}
+struct Opening {
+    request: Request,
+    touched: i64,
+    worker: std::thread::JoinHandle<Result<Launched>>,
+}
+
+fn last_touch(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(touched),0) FROM work_context WHERE device=?",
+        [ws::device()],
+        |r| r.get(0),
+    )?)
+}
+
+fn failed_launch(db: &Connection, id: &str) -> Result<()> {
+    if !id.is_empty() {
+        db.execute("UPDATE task_runs SET state='failed',finished=unixepoch() WHERE id=? AND state='starting'",[id])?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Runner {
     pub runs: Vec<Run>,
+    pending: Vec<Opening>,
 }
 impl Runner {
+    pub fn launching(&self) -> usize {
+        self.pending.len()
+    }
+    pub fn starting(&self) -> impl Iterator<Item = &Spec> {
+        self.pending.iter().filter_map(|p| match &p.request {
+            Request::Task { plan, .. } => Some(&plan.spec),
+            _ => None,
+        })
+    }
+    pub fn open_path(
+        &mut self,
+        db: &Connection,
+        location: files::OpenPath,
+        project: &str,
+        path: &str,
+        action: &'static str,
+    ) -> Result<()> {
+        ensure!(!self.pending.iter().any(|v|matches!(&v.request,Request::File{project:id,path:p,..} if id==project && p==path)),"正在打开");
+        let touched = last_touch(db)?;
+        let worker = std::thread::Builder::new().spawn(move || {
+            location.open()?;
+            Ok(None)
+        })?;
+        self.pending.push(Opening {
+            request: Request::File {
+                project: project.into(),
+                path: path.into(),
+                action,
+            },
+            touched,
+            worker,
+        });
+        Ok(())
+    }
     pub fn busy(&self) -> usize {
-        self.runs.iter().filter(|r| r.live()).count()
+        self.pending.len() + self.runs.iter().filter(|r| r.live()).count()
     }
     pub fn get(&self, id: &str) -> Option<&Run> {
         self.runs.iter().find(|r| r.id == id)
@@ -361,6 +422,11 @@ impl Runner {
     }
     pub fn poll(&mut self, db: &Connection) -> Result<bool> {
         let mut changed = false;
+        while let Some(i) = self.pending.iter().position(|p| p.worker.is_finished()) {
+            let item = self.pending.remove(i);
+            self.finish_launch(db, item)?;
+            changed = true;
+        }
         for r in &mut self.runs {
             changed |= r.poll(db)?;
         }
@@ -374,74 +440,155 @@ impl Runner {
         remember: bool,
     ) -> Result<String> {
         let spec = &plan.spec;
+        ensure!(!self.starting().any(|s| s.id == spec.id), "正在启动");
         let hold = approved(db, plan, confirm, remember)?;
         let (mut cmd, secrets) = executable(plan, &hold)?;
-        if spec.role != "job" {
-            open_tool(cmd, &spec.role)?;
-            record_trust(db, plan, remember)?;
-            ws::remember(db, &spec.project, "project", "", "TOOL")?;
-            return Ok(String::new());
-        }
         let lease = lease(db, &spec.id)?;
-        let id = Uuid::new_v4().to_string();
-        let tx = db.unchecked_transaction()?;
-        ensure!(
-            config::current(&tx, &spec.project, &spec.id)? == *spec,
-            "配置已改变"
-        );
-        ensure!(
-            !running(&tx, &spec.id)? && !self.runs.iter().any(|r| r.live() && r.task == spec.id),
-            "重复启动"
-        );
-        tx.execute("INSERT INTO task_runs(id,task,project,device,name,state,identity) VALUES(?,?,?,?,?,'starting',?)",
+        let touched = last_touch(db)?;
+        let role = spec.role.clone();
+        let id = if role == "job" {
+            let id = Uuid::new_v4().to_string();
+            let tx = db.unchecked_transaction()?;
+            ensure!(
+                config::current(&tx, &spec.project, &spec.id)? == *spec,
+                "配置已改变"
+            );
+            ensure!(
+                !running(&tx, &spec.id)?
+                    && !self.runs.iter().any(|r| r.live() && r.task == spec.id),
+                "重复启动"
+            );
+            tx.execute("INSERT INTO task_runs(id,task,project,device,name,state,identity) VALUES(?,?,?,?,?,'starting',?)",
             params![id,spec.id,spec.project,plan.device,spec.name,plan.identity])?;
-        tx.commit()?;
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                db.execute(
-                    "UPDATE task_runs SET state='failed',finished=unixepoch() WHERE id=?",
-                    [&id],
-                )?;
-                anyhow::bail!(
+            tx.commit()?;
+
+            id
+        } else {
+            String::new()
+        };
+        // 系统创建进程时仍持有程序和目录，主线程继续处理输入。
+        let worker = std::thread::Builder::new().spawn(move || -> Result<Launched> {
+            let _guard = hold;
+            if role != "job" {
+                open_tool(cmd, &role)?;
+                return Ok(None);
+            }
+            let mut child = cmd.spawn().map_err(|e| {
+                anyhow::anyhow!(
                     "未启动任务，系统错误 {}",
-                    err.raw_os_error().unwrap_or_default()
-                );
-            }
-        };
-        #[cfg(target_os = "linux")]
-        let handle = {
-            use std::os::fd::FromRawFd;
-            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32 };
-            (raw >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
-        };
-        let tail = Tail::attach(&mut child, secrets);
-        if self.runs.len() >= 24 {
-            if let Some(i) = self.runs.iter().position(|r| !r.live()) {
-                self.runs.remove(i);
-            }
-        }
-        self.runs.push(Run {
-            id: id.clone(),
-            project: spec.project.clone(),
-            title: spec.name.clone(),
-            task: spec.id.clone(),
-            state: "running",
-            program: plan.program.display().to_string(),
-            work: plan.work.display().to_string(),
-            child: Some(child),
-            lease,
-            tail,
-            code: None,
-            started: chrono::Utc::now().timestamp(),
-            stopped: None,
-            #[cfg(target_os = "linux")]
-            handle,
+                    e.raw_os_error().unwrap_or_default()
+                )
+            })?;
+            let tail = Tail::attach(&mut child, secrets);
+            Ok(Some((child, tail)))
         });
-        db.execute("UPDATE task_runs SET state='running' WHERE id=?", [&id])?;
-        record_trust(db, plan, remember)?;
-        ws::remember(db, &spec.project, "project", "", "RUN")?;
+        let worker = match worker {
+            Ok(w) => w,
+            Err(_) => {
+                failed_launch(db, &id)?;
+                anyhow::bail!("无法创建启动线程")
+            }
+        };
+        self.pending.push(Opening {
+            request: Request::Task {
+                id: id.clone(),
+                plan: Box::new(plan.clone()),
+                lease,
+                remember,
+            },
+            touched,
+            worker,
+        });
         Ok(id)
+    }
+
+    fn finish_launch(&mut self, db: &Connection, opening: Opening) -> Result<()> {
+        let Opening {
+            request,
+            touched,
+            worker,
+        } = opening;
+        let result = worker
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("启动线程中断")));
+        let (id, plan, lease, remember) = match request {
+            Request::File {
+                project,
+                path,
+                action,
+            } => {
+                result?;
+                if !project.is_empty() && touched == last_touch(db)? {
+                    ws::remember(db, &project, "project", &path, action)?;
+                }
+                return Ok(());
+            }
+            Request::Task {
+                id,
+                plan,
+                lease,
+                remember,
+            } => (id, plan, lease, remember),
+        };
+        let spec = &plan.spec;
+        let opened = match result {
+            Ok(v) => v,
+            Err(e) => {
+                failed_launch(db, &id)?;
+                return Err(e);
+            }
+        };
+        let action = if let Some((child, tail)) = opened {
+            #[cfg(target_os = "linux")]
+            let handle = {
+                use std::os::fd::FromRawFd;
+                let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) as i32 };
+                (raw >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
+            };
+            if self.runs.len() >= 24 {
+                if let Some(i) = self.runs.iter().position(|r| !r.live()) {
+                    self.runs.remove(i);
+                }
+            }
+            self.runs.push(Run {
+                id: id.clone(),
+                project: spec.project.clone(),
+                title: spec.name.clone(),
+                task: spec.id.clone(),
+                state: "running",
+                program: plan.program.display().to_string(),
+                work: plan.work.display().to_string(),
+                child: Some(child),
+                lease,
+                tail,
+                code: None,
+                started: chrono::Utc::now().timestamp(),
+                stopped: None,
+                #[cfg(target_os = "linux")]
+                handle,
+            });
+            db.execute("UPDATE task_runs SET state='running' WHERE id=?", [&id])?;
+
+            "RUN"
+        } else {
+            "TOOL"
+        };
+        if remember
+            && config::current(db, &spec.project, &spec.id).is_ok_and(|s| s == *spec)
+            && ws::project_folder(db, &spec.project).is_ok_and(|p| p == plan.root)
+        {
+            db.execute(
+                "INSERT OR REPLACE INTO task_trust(task,identity) VALUES(?,?)",
+                [&spec.id, &plan.identity],
+            )?;
+        }
+        // 启动期间用户打开的文档优先。
+        if touched == last_touch(db)? {
+            ws::remember(db, &spec.project, "project", "", action)?;
+        } else {
+            ws::activity(db, action, &spec.project, &spec.name, "")?;
+        }
+        Ok(())
     }
     pub fn stop(&mut self, db: &Connection, id: &str, force: bool) -> Result<()> {
         local(db)?;

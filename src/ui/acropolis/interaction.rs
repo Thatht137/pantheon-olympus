@@ -42,7 +42,7 @@ impl Deck<'_> {
             interrupt,
         });
         // 合并同一帧内完成的查询，避免先重绘旧页。
-        if notice.recv_timeout(Duration::from_millis(25)).is_ok() {
+        if notice.recv_timeout(Duration::from_millis(50)).is_ok() {
             return self.finish_find();
         }
         self.old.message = self.old.look.t("查找中", "Searching").into();

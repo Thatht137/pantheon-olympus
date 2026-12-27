@@ -528,6 +528,24 @@ fn managed_job_from_project_to_log_and_back() -> Result<()> {
         press(&mut deck, Key::Enter);
         confirm_choice(&mut deck, mouse);
         assert_eq!(deck.view.page, Page::Monitor);
+        assert_eq!(deck.control.runner.launching(), 1);
+        assert_eq!(deck.control.runner.busy(), 1);
+        assert_eq!(crate::tasks::history(&db)?[0]["state"], "starting");
+        press(&mut deck, Key::Char('q'));
+        assert!(!deck.close && deck.modal.is_none());
+        press(&mut deck, Key::Char('?'));
+        assert!(
+            matches!(&deck.old.overlay, Overlay::Sheet(sheet) if sheet.title==deck.old.look.t("操作帮助","Help"))
+        );
+        press(&mut deck, Key::Esc);
+        assert!(matches!(deck.old.overlay, Overlay::None));
+        assert_eq!(deck.view.page, Page::Monitor);
+        let launch = Instant::now();
+        while deck.control.runner.starting().next().is_some() {
+            assert!(launch.elapsed().as_secs() < 180);
+            thread::sleep(Duration::from_millis(100));
+            deck.tick()?;
+        }
         let start = Instant::now();
         while !render(&mut deck, 136, 31).contains("OLY-RUN-READY") {
             assert!(start.elapsed().as_secs() < 10);

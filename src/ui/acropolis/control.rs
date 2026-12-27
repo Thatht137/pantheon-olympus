@@ -95,6 +95,9 @@ impl Control {
         })
     }
     pub(super) fn state(&self, project: &str, l: Look) -> String {
+        if let Some(s) = self.runner.starting().find(|s| s.project == project) {
+            return format!("{}  {}", status(l, "starting"), s.name);
+        }
         if let Some(run) = self.runner.project(project) {
             return format!("{}  {}", status(l, run.state), run.title);
         }
@@ -132,9 +135,10 @@ impl Deck<'_> {
             return Ok(false);
         }
         self.control.tick = Some(Instant::now());
+        let pending = self.control.runner.launching();
         let dirty = self.control.runner.poll(db)?;
         let n = self.control.runner.busy();
-        let finished = self.control.last_busy != n;
+        let finished = self.control.last_busy != n || pending != self.control.runner.launching();
         if finished {
             self.control.last_busy = n;
             self.control.recent = tasks::history(db)?;

@@ -283,6 +283,11 @@ impl Deck<'_> {
                     self.old.originals()?;
                 }
             }
+            Action::Quit | Action::Close if self.control.runner.launching() != 0 => {
+                self.old.message = l
+                    .t("正在启动，稍后可退出", "Starting, wait before quitting")
+                    .into();
+            }
             Action::Quit => {
                 if self.control.runner.busy() > 0 {
                     self.quit_jobs();
@@ -607,33 +612,35 @@ impl Deck<'_> {
         Ok(())
     }
     pub(super) fn folder(&mut self) -> Result<()> {
-        let id = self.id();
-        files::reveal_project(self.old.db, id)?;
-        ws::remember(self.old.db, id, "project", "", "FOLDER")
+        let id = self.id().to_owned();
+        let location = files::project_path(self.old.db, &id)?;
+        self.control
+            .runner
+            .open_path(self.old.db, location, &id, "", "FOLDER")
     }
     pub(super) fn locate(&mut self, original: bool) -> Result<()> {
         let r = self.doc().unwrap_or_else(|| self.current()).clone();
-        if let Some(n) = r["item_id"].as_i64() {
-            files::open_inventory(self.old.db, n, original)?;
+        let location = if let Some(n) = r["item_id"].as_i64() {
+            files::inventory_path(self.old.db, n, original)?
         } else if r["file_id"].is_string() && r["path"].is_string() && !self.old.demo() {
             let path = field(&r, "path");
             let owner:String=self.old.db.query_row("SELECT a.record_id FROM record_files a JOIN locations l ON a.file_id=l.file_id
                  JOIN records r ON r.id=a.record_id WHERE l.path=? AND l.file_id=? AND l.state='available' ORDER BY r.kind='file' DESC LIMIT 1",
                 [path,field(&r,"file_id")],|q|q.get(0)).context("原件已离线")?;
-            files::open_at(self.old.db, &owner, original, Some(path))?;
+            files::attached_path(self.old.db, &owner, original, path)?
         } else if r["kind"] == "project" && !original {
             return self.folder();
         } else {
             return self.bridge(Command::Open(original));
-        }
+        };
         let project = if self.view.page == Page::Projects {
             self.id()
         } else {
             field(&r, "project")
-        };
-        if !project.is_empty() {
-            ws::remember(self.old.db, project, "project", field(&r, "path"), "OPEN")?;
         }
-        Ok(())
+        .to_owned();
+        self.control
+            .runner
+            .open_path(self.old.db, location, &project, field(&r, "path"), "OPEN")
     }
 }

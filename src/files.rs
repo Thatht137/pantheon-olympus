@@ -425,26 +425,45 @@ pub fn open_at(db: &Connection, id: &str, original: bool, selected: Option<&str>
     Ok(result)
 }
 
-pub fn reveal_project(db: &Connection, id: &str) -> Result<()> {
-    let folder = crate::workspace::project_folder(db, id)?;
-    launch(&folder, None)
+pub struct OpenPath {
+    target: PathBuf,
+    item: Option<PathBuf>,
+}
+impl OpenPath {
+    pub fn open(self) -> Result<()> {
+        launch(&self.target, self.item.as_deref())
+    }
 }
 
-pub fn open_inventory(db: &Connection, id: i64, original: bool) -> Result<()> {
-    if original {
-        let item = inventory::located_file(db, id)?;
-        let meta = fs::symlink_metadata(&item)?;
-        if can_open(&item, &meta) {
-            ensure!(inventory::located_file(db, id)? == item, "文件已变更");
-            return launch(&item, None);
-        }
+pub fn project_path(db: &Connection, id: &str) -> Result<OpenPath> {
+    Ok(OpenPath {
+        target: crate::workspace::project_folder(db, id)?,
+        item: None,
+    })
+}
+
+pub fn attached_path(db: &Connection, id: &str, original: bool, path: &str) -> Result<OpenPath> {
+    let (target, _, item) = find_path(db, id, original, Some(path))?;
+    Ok(OpenPath { target, item })
+}
+
+pub fn inventory_path(db: &Connection, id: i64, original: bool) -> Result<OpenPath> {
+    let item = inventory::located_file(db, id)?;
+    if original && can_open(&item, &fs::symlink_metadata(&item)?) {
+        ensure!(inventory::located_file(db, id)? == item, "文件已变更");
+        return Ok(OpenPath {
+            target: item,
+            item: None,
+        });
     }
-    locate_inventory(db, id)
+    Ok(OpenPath {
+        target: item.parent().context("文件位置无效")?.to_owned(),
+        item: Some(item),
+    })
 }
 
 pub fn locate_inventory(db: &Connection, id: i64) -> Result<()> {
-    let item = inventory::located_file(db, id)?;
-    launch(item.parent().context("文件位置无效")?, Some(&item))
+    inventory_path(db, id, false)?.open()
 }
 
 fn launch(target: &Path, item: Option<&Path>) -> Result<()> {

@@ -138,6 +138,12 @@ fn ignores_marked_and_private_folders_without_dropping_common_names() -> Result<
     let report = refresh(&db, &root)?;
     assert_eq!(report["errors"], 0);
     assert_eq!(list(&db, "fixture.txt", 0, 20)?["total"], 5);
+    for q in ["fixture.txt", "windows/fixture.txt", "missing-file"] {
+        assert_eq!(
+            json!(first_matches(&db, q, 2)?),
+            list(&db, q, 0, 2)?["rows"]
+        );
+    }
     assert_eq!(list(&db, "marked", 0, 20)?["total"], 0);
     assert_eq!(list(&db, "crate/target", 0, 20)?["total"], 0);
     assert_eq!(count(&db)?, 6);

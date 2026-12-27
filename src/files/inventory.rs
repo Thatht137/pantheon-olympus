@@ -774,7 +774,7 @@ fn filter(query: &str) -> (String, Vec<rusqlite::types::Value>) {
 pub fn list(db: &Connection, query: &str, offset: usize, limit: usize) -> Result<Value> {
     writable(db)?;
     let tx = db.unchecked_transaction()?;
-    let (predicate, mut args) = filter(query);
+    let (predicate, args) = filter(query);
     let (mut total,updated_at):(usize,String)=tx.query_row(
         "SELECT COALESCE(sum(files),0),COALESCE(datetime(max(updated_at),'localtime'),'') FROM inventory_sources",
         [],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -785,31 +785,50 @@ pub fn list(db: &Connection, query: &str, offset: usize, limit: usize) -> Result
             |r| r.get(0),
         )?;
     }
+    let rows = if offset < total && limit != 0 {
+        page_rows(&tx, &predicate, args, offset, limit)?
+    } else {
+        Vec::new()
+    };
+    tx.commit()?;
+    Ok(json!({"total":total,"offset":offset,"updated_at":updated_at,"rows":rows}))
+}
+
+pub(crate) fn first_matches(db: &Connection, query: &str, limit: usize) -> Result<Vec<Value>> {
+    writable(db)?;
+    let (predicate, args) = filter(query);
+    page_rows(db, &predicate, args, 0, limit)
+}
+
+fn page_rows(
+    db: &Connection,
+    predicate: &str,
+    mut args: Vec<rusqlite::types::Value>,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
-    if offset < total && limit != 0 {
-        args.push((limit.min(1000) as i64).into());
-        args.push(i64::try_from(offset)?.into());
-        // 先截取页内文件，再为这些行拼接目录。
-        let sql = format!(
-            "SELECT page.id,page.title,d.path,page.size,page.modified_ns FROM
+    args.push((limit.min(1000) as i64).into());
+    args.push(i64::try_from(offset)?.into());
+    // 先截取页内文件，再为这些行拼接目录。
+    let sql = format!(
+        "SELECT page.id,page.title,d.path,page.size,page.modified_ns FROM
             (SELECT i.id,i.title,i.directory_id,i.size,i.modified_ns FROM inventory_items i
              {predicate} ORDER BY i.id LIMIT ? OFFSET ?) page
             JOIN inventory_directories d ON d.id=page.directory_id ORDER BY page.id"
-        );
-        let mut stmt = tx.prepare(&sql)?;
-        let mut page = stmt.query(params_from_iter(args.iter()))?;
-        while let Some(row) = page.next()? {
-            let title: String = row.get(1)?;
-            let path = PathBuf::from(row.get::<_, String>(2)?).join(&title);
-            let date = DateTime::<Utc>::from_timestamp_nanos(row.get(4)?).with_timezone(&Local);
-            rows.push(json!({
-                "id":row.get::<_,i64>(0)?,"title":title,"path":path,"size":row.get::<_,u64>(3)?,
-                "modified":date.format("%Y-%m-%d %H:%M:%S").to_string()
-            }));
-        }
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let mut page = stmt.query(params_from_iter(args.iter()))?;
+    while let Some(row) = page.next()? {
+        let title: String = row.get(1)?;
+        let path = PathBuf::from(row.get::<_, String>(2)?).join(&title);
+        let date = DateTime::<Utc>::from_timestamp_nanos(row.get(4)?).with_timezone(&Local);
+        rows.push(json!({
+            "id":row.get::<_,i64>(0)?,"title":title,"path":path,"size":row.get::<_,u64>(3)?,
+            "modified":date.format("%Y-%m-%d %H:%M:%S").to_string()
+        }));
     }
-    tx.commit()?;
-    Ok(json!({"total":total,"offset":offset,"updated_at":updated_at,"rows":rows}))
+    Ok(rows)
 }
 
 #[derive(Clone, Default)]

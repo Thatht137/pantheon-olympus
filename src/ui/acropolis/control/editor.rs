@@ -256,7 +256,9 @@ impl Deck<'_> {
                         continue;
                     }
                     let mut title = s.name.clone();
-                    if let Some(r) = self.control.recent.iter().find(|r| r["task"] == s.id) {
+                    if self.control.runner.starting().any(|v| v.id == s.id) {
+                        title = format!("{}   {}", s.name, status(l, "starting"));
+                    } else if let Some(r) = self.control.recent.iter().find(|r| r["task"] == s.id) {
                         title = format!("{}   {}", s.name, status(l, field(r, "state")));
                     }
                     options.push(item(&title, Choose(index)));
@@ -301,9 +303,14 @@ impl Deck<'_> {
             }
             Choose(n) => {
                 let s = self.control.specs.get(n).context("配置已变化")?.clone();
+                ensure!(
+                    !self.control.runner.starting().any(|v| v.id == s.id),
+                    "正在启动"
+                );
                 self.control.plan = None;
                 let live = self.control.recent.iter().any(|v| {
-                    v["task"] == s.id && matches!(field(v, "state"), "running" | "stopping")
+                    v["task"] == s.id
+                        && matches!(field(v, "state"), "starting" | "running" | "stopping")
                 });
                 let mut options = if live {
                     vec![item("查看监控", Show)]
@@ -407,6 +414,10 @@ impl Deck<'_> {
                 );
             }
             Bind => {
+                ensure!(
+                    !self.control.runner.starting().any(|v| v.project == id),
+                    "正在启动"
+                );
                 tasks::bind(db, &id, &self.control.target)?;
                 self.git = Value::Null;
                 self.git_job = None;
