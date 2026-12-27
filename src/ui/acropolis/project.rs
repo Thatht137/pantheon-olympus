@@ -224,7 +224,6 @@ impl Deck<'_> {
             "evidence_hit",
             "anchor",
             "path",
-            "subject",
             "locator",
         ] {
             if !field(r, key).is_empty() && field(r, key) != field(r, "title") {
@@ -239,7 +238,15 @@ impl Deck<'_> {
             };
             out.push(format!(
                 "{}  {}  {state}",
-                field(e, "field"),
+                match field(e, "field") {
+                    "missing_equipment" => l.t("所缺设备", "Required equipment"),
+                    k =>
+                        if l.en {
+                            k
+                        } else {
+                            crate::materials::label(k)
+                        },
+                },
                 field(e, "value")
             ));
             if !field(e, "locator").is_empty() {
@@ -308,7 +315,11 @@ impl Deck<'_> {
                         2,
                         y + 1,
                         r.width,
-                        &format!("{}   {hint}", field(row, "reason")),
+                        &format!(
+                            "{}   {}",
+                            field(row, "reason"),
+                            hint.split_whitespace().collect::<Vec<_>>().join(" ")
+                        ),
                         l.soft(),
                     );
                     self.hit(part(r, 0, y, r.width, 2), Hit::Select(Zone::Main, i));

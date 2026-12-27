@@ -114,6 +114,8 @@ impl Preview {
                 direct
             ],
         )?;
+        crate::memory::observe(&tx, &t.id, Path::new(&t.stored), &self.output.body)?;
+        crate::materials::observe(&tx, &t.id, Path::new(&t.stored), &self.output.body)?;
         tx.commit()?;
         Ok(
             json!({"file_id":t.id,"method":self.method(),"pages":self.pages,"indexed":true,"review_state":"pending"}),
@@ -200,6 +202,15 @@ pub fn clear(db: &Connection, expected: &Value) -> Result<Value> {
     );
     tx.execute(
         "UPDATE files SET body='',extraction_state='unindexed' WHERE id=?",
+        [file],
+    )?;
+    tx.execute("DELETE FROM revisit_clues WHERE file_id=?", [file])?;
+    tx.execute(
+        "DELETE FROM material_groups WHERE source=? AND state!='applied'",
+        [file],
+    )?;
+    tx.execute(
+        "UPDATE material_groups SET snippet='' WHERE source=?",
         [file],
     )?;
     tx.commit()?;

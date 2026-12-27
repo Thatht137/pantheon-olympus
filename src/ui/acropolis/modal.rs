@@ -9,6 +9,7 @@ impl Prompt {
             Self::Next => l.t("记录停点", "Next step"),
             Self::Goal => l.t("当前目标", "Goal"),
             Self::Keyword => l.t("同义词  词语 = 别名", "Synonym  word = alias"),
+            Self::Recall(input) => input.title(l),
             Self::LocatePath => l.t("核对位置", "Check new location"),
             Self::Destination => l.t("导出到", "Export to"),
             Self::Associate => l.t("关联档案", "Link record"),
@@ -32,6 +33,7 @@ fn filtered(items: &[(String, Action)], query: &str) -> Vec<usize> {
 impl Deck<'_> {
     pub(super) fn form(&mut self, prompt: Prompt) {
         let text = match prompt {
+            Prompt::Recall(input) => input.original(self.current()),
             Prompt::Note => &self.draft,
             Prompt::Query | Prompt::Filter => &self.view.query,
             Prompt::Next => field(self.current(), "next_step"),
@@ -100,6 +102,27 @@ impl Deck<'_> {
             l.t("/  查找    q  退出", "/  Search    q  Quit"),
         ];
         match self.view.page {
+            Page::Research => lines.insert(
+                0,
+                l.t(
+                    "b  新尝试    f  原文    h  历史    g  研究操作",
+                    "b  Attempt    f  Source    h  History    g  Actions",
+                ),
+            ),
+            Page::Palace => lines.insert(
+                0,
+                l.t(
+                    "b  转为问题    l  关联    d  建议    ]  展开    g  关系",
+                    "b  Question    l  Link    d  Suggestions    ]  Expand    g  Actions",
+                ),
+            ),
+            Page::Timeline => lines.insert(
+                0,
+                l.t(
+                    "[ ]  年月日    w  时间依据    y  年鉴    g  操作",
+                    "[ ]  Zoom    w  Time    y  Yearbook    g  Actions",
+                ),
+            ),
             Page::Library => lines.insert(
                 0,
                 l.t(
@@ -269,6 +292,7 @@ impl Deck<'_> {
             items.push((page.name(l).into(), Action::Page(page)));
         }
         items.splice(0..0, self.archive_menu());
+        items.splice(0..0, self.recall_menu());
         self.menu(l.t("命令", "Commands"), items);
     }
 
@@ -319,6 +343,7 @@ impl Deck<'_> {
                 self.refresh()?;
                 self.old.message = l.t("已保存", "Saved").into();
             }
+            Prompt::Recall(input) => self.recall_input(input, text)?,
             Prompt::Associate => self.lookup_target(text)?,
             Prompt::Destination => self.export_destination(text)?,
             Prompt::LocatePath => {
@@ -397,8 +422,13 @@ impl Deck<'_> {
                 source,
             } => match k {
                 Some(Key::Esc) => {
-                    if *prompt == Prompt::Note && !editor.value.trim().is_empty() {
+                    if matches!(
+                        *prompt,
+                        Prompt::Note | Prompt::Recall(recall::Input::Attempt)
+                    ) && !editor.value.trim().is_empty()
+                    {
                         self.modal = Some(Modal::NoteExit {
+                            prompt: *prompt,
                             draft: editor.value.clone(),
                             source: *source,
                             pos: 0,
@@ -468,16 +498,30 @@ impl Deck<'_> {
                 Some(Key::Tab | Key::BackTab) => *yes = !*yes,
                 _ => {}
             },
-            Modal::NoteExit { draft, source, pos } => match k {
+            Modal::NoteExit {
+                prompt,
+                draft,
+                source,
+                pos,
+            } => match k {
                 Some(Key::Up | Key::BackTab) => *pos = (*pos + 2) % 3,
                 Some(Key::Down | Key::Tab) => *pos = (*pos + 1) % 3,
                 Some(Key::Esc | Key::Enter) => {
                     if *pos == 0 || k == Some(Key::Esc) {
                         self.modal = Some(Modal::Form {
-                            prompt: Prompt::Note,
+                            prompt: *prompt,
                             editor: Editor::new(draft),
                             source: *source,
                         });
+                    } else if matches!(*prompt, Prompt::Recall(recall::Input::Attempt)) {
+                        let body = if *pos == 1 { draft.as_str() } else { "" };
+                        crate::memory::draft(
+                            self.old.db,
+                            field(&self.pending, "question"),
+                            body,
+                            field(&self.pending, "clue"),
+                        )?;
+                        self.refresh()?;
                     } else if *pos == 1 {
                         self.draft = draft.clone()
                     } else {
@@ -620,8 +664,8 @@ impl Deck<'_> {
                     if *yes { l.badge() } else { l.panel() },
                 );
             }
-            Modal::NoteExit { pos, .. } => {
-                let r = l.popup(f, area, l.t("速记", "Note"), 40, 6);
+            Modal::NoteExit { prompt, pos, .. } => {
+                let r = l.popup(f, area, prompt.title(l), 40, 6);
                 for (i, name) in [
                     l.t("继续编辑", "Continue editing"),
                     l.t("保留草稿", "Keep draft"),

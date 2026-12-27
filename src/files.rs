@@ -20,7 +20,11 @@ mod platform;
 mod scanner;
 
 pub use operations::{execute, preview_move, preview_undo, recover};
-pub(crate) use scanner::sensitive;
+pub(crate) use scanner::{scan_observed, sensitive};
+
+pub(crate) fn valid_watched_root(db: &Connection, path: &Path) -> bool {
+    validate_root(db, path).is_ok()
+}
 pub use scanner::{add_root, preview_root, preview_root_cancel, remove_root, scan};
 
 fn text(path: &Path) -> Result<&str> {

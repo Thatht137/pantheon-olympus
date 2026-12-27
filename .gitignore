@@ -21,6 +21,8 @@
 !/src/ui/acropolis/
 !/src/materials/
 !/src/ui/acropolis/archive/
+!/src/memory/
+!/src/ui/acropolis/recall/
 !/tests/
 
 !/.github/ISSUE_TEMPLATE/bug.md
@@ -58,6 +60,7 @@
 !/migrations/006_updates.sql
 !/migrations/007_workspace.sql
 !/migrations/008_materials.sql
+!/migrations/009_memory.sql
 !/scripts/acropolis.py
 !/scripts/benchmark.py
 !/scripts/connect.ps1
@@ -95,6 +98,13 @@
 !/src/materials/review.rs
 !/src/materials/showcase.rs
 !/src/materials/tests.rs
+!/src/memory.rs
+!/src/memory/chronicle.rs
+!/src/memory/links.rs
+!/src/memory/sources.rs
+!/src/memory/study.rs
+!/src/memory/revisit.rs
+!/src/memory/tests.rs
 !/src/model.rs
 !/src/model/client.rs
 !/src/model/tests.rs
@@ -118,6 +128,9 @@
 !/src/ui/acropolis/layout.rs
 !/src/ui/acropolis/modal.rs
 !/src/ui/acropolis/project.rs
+!/src/ui/acropolis/recall.rs
+!/src/ui/acropolis/recall/actions.rs
+!/src/ui/acropolis/recall/screens.rs
 !/src/ui/acropolis/tests.rs
 !/src/ui/action.rs
 !/src/ui/assist.rs

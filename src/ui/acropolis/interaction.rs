@@ -114,6 +114,9 @@ impl Deck<'_> {
         self.focus(order[(i + if reverse { order.len() - 1 } else { 1 }) % order.len()])
     }
     fn select(&mut self, zone: Zone, index: usize) -> Result<()> {
+        if recall::local(self.view.page) {
+            return self.recall_select(zone, index);
+        }
         if archive::local(self.view.page) {
             return self.archive_select(zone, index);
         }
@@ -143,6 +146,10 @@ impl Deck<'_> {
         let v = &self.view;
         let (index, count) = match zone {
             Zone::Feed => (v.feed, self.events.len()),
+            Zone::Nav if matches!(v.page, Page::Research | Page::Palace) => (v.pos, v.rows.len()),
+            Zone::Nav if v.page == Page::Timeline => (v.side, v.docs.len()),
+            Zone::Main if v.page == Page::Research => (v.side, self.study_actions().len()),
+            Zone::Main if v.page == Page::Palace => (v.side, v.docs.len()),
             Zone::Nav if v.page == Page::Review => (v.pos, v.rows.len()),
             Zone::Nav if matches!(v.page, Page::Library | Page::Museum) => (v.side, v.docs.len()),
             Zone::Main if v.page == Page::Review => (v.side, array(&v.detail, "fields").len()),
@@ -293,6 +300,9 @@ impl Deck<'_> {
             if !self.legacy && self.old.desk.is_none() {
                 self.refresh()?;
             }
+            return Ok(());
+        }
+        if self.recall_key(k)? {
             return Ok(());
         }
         if self.archive_key(k)? {

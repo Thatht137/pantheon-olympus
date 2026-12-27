@@ -91,6 +91,8 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
                          OR (number IS NOT NULL AND (printf('%02d',number)={param} OR cast(number AS TEXT)={param}))
                     UNION ALL SELECT record_id FROM aliases WHERE instr(lower(alias),{param})
                     UNION ALL SELECT record_id FROM tags WHERE instr(lower(tag),{param})
+                    UNION ALL SELECT question FROM attempts WHERE instr(lower(body),{param})
+                    UNION ALL SELECT record_id FROM questions WHERE instr(lower(blocker||' '||required||' '||next_step),{param})
                     UNION ALL SELECT record_id FROM inventory_refs WHERE instr(lower(title),{param})
                     UNION ALL SELECT record_id FROM project_paths WHERE instr(lower(path),{param})
                     UNION ALL SELECT record_id FROM evidence WHERE instr(lower(value),{param}) OR instr(lower(locator),{param})
@@ -115,12 +117,14 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
           WHEN EXISTS(SELECT 1 FROM evidence e WHERE r.id=e.record_id AND
                   (instr(lower(e.value),{p}) OR instr(lower(e.locator),{p}))) THEN 5
           WHEN EXISTS(SELECT 1 FROM tags t WHERE t.record_id=r.id AND instr(lower(t.tag),{p})) THEN 6
-          WHEN instr(lower(r.summary),{p}) THEN 7
+          WHEN instr(lower(r.summary),{p}) OR EXISTS(SELECT 1 FROM attempts a WHERE a.question=r.id AND instr(lower(a.body),{p})) THEN 7
           WHEN {p} IS NULL THEN 9 ELSE 8 END AS score,
           (SELECT e.value||'  '||coalesce(e.locator,'') FROM evidence e WHERE e.record_id=r.id AND
               (instr(lower(e.value),{p}) OR instr(lower(e.locator),{p})) ORDER BY e.review_state='verified' DESC LIMIT 1) AS evidence_hit,
-          (SELECT substr(f.body,max(1,instr(lower(f.body),{p})-20),90) FROM files f
-               JOIN record_files a ON f.id=a.file_id WHERE a.record_id=r.id AND instr(lower(f.body),{p}) LIMIT 1) AS snippet
+          coalesce((SELECT substr(t.body,max(1,instr(lower(t.body),{p})-20),90) FROM attempts t
+            WHERE t.question=r.id AND instr(lower(t.body),{p}) ORDER BY t.rowid DESC LIMIT 1),
+           (SELECT substr(f.body,max(1,instr(lower(f.body),{p})-20),90) FROM files f
+               JOIN record_files a ON f.id=a.file_id WHERE a.record_id=r.id AND instr(lower(f.body),{p}) LIMIT 1)) AS snippet
           FROM records r WHERE {}
           ORDER BY score,(SELECT count(*) FROM evidence e WHERE e.record_id=r.id AND e.review_state='verified') DESC,
           (SELECT max(touched) FROM work_context c WHERE c.object_id=r.id) DESC,r.id LIMIT 300",tests.join(" AND "));

@@ -6,6 +6,7 @@ mod files;
 mod harness;
 mod journal;
 mod materials;
+mod memory;
 mod model;
 mod monitor;
 mod prometheus;

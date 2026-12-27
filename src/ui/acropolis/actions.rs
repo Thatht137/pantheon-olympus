@@ -9,21 +9,8 @@ impl Deck<'_> {
             Action::Page(page) => self.navigate(page)?,
             Action::Archive(op) => self.archive_op(op)?,
             Action::Lens(page) if archive::local(page) => self.archive_page(page, Some(&id))?,
-            Action::Lens(page) => {
-                let section = match page {
-                    Page::Timeline => Section::Timeline,
-                    _ => Section::Palace,
-                };
-                self.old.navigate(section)?;
-                self.old.refresh(&id)?;
-                if self.old.id() != id {
-                    self.old.message = l
-                        .t("该视角没有此记录", "Unavailable for this record")
-                        .into();
-                } else {
-                    self.legacy = true;
-                }
-            }
+            Action::Lens(page) => self.recall_page(page, Some(&id))?,
+            Action::Recall(op) => self.recall_op(op)?,
             Action::Prompt(p) => self.form(p),
             Action::Register => self.old.command(Command::Register)?,
             Action::Note => self.form(Prompt::Note),
@@ -201,10 +188,8 @@ impl Deck<'_> {
                 self.refresh()?;
             }
             Page::Projects => self.project_page(&current)?,
-            Page::Research => self.legacy_page(Section::Research)?,
+            Page::Research | Page::Palace | Page::Timeline => self.recall_page(page, None)?,
             Page::Library | Page::Museum | Page::Review => self.archive_page(page, None)?,
-            Page::Palace => self.legacy_page(Section::Palace)?,
-            Page::Timeline => self.legacy_page(Section::Timeline)?,
             Page::Monitor => self.old.open_desk(super::super::desk::Page::Processes)?,
             Page::Search => self.form(Prompt::Query),
             Page::Detail => self.detail(&current)?,
@@ -230,6 +215,18 @@ impl Deck<'_> {
 
     pub(super) fn open_selected(&mut self) -> Result<()> {
         let id = self.id().to_owned();
+        if matches!(
+            field(self.current(), "kind"),
+            "study" | "experiment" | "research" | "question" | "discovery"
+        ) {
+            return self.recall_page(Page::Research, Some(&id));
+        }
+        if self.current()["route"] == "palace" {
+            return self.recall_page(Page::Palace, Some(&id));
+        }
+        if self.current()["route"] == "museum" {
+            return self.archive_page(Page::Museum, Some(&id));
+        }
         if self.current()["case"] == 1 {
             return self.archive_page(Page::Review, Some(&id));
         }
@@ -251,6 +248,9 @@ impl Deck<'_> {
     }
 
     pub(super) fn enter(&mut self) -> Result<()> {
+        if recall::local(self.view.page) {
+            return self.recall_enter();
+        }
         if archive::local(self.view.page) {
             return self.archive_enter();
         }
@@ -267,6 +267,32 @@ impl Deck<'_> {
                 .get(self.view.feed)
                 .map(|e| field(e, "id").to_owned())
                 .unwrap_or_default();
+            if let Some(item) = self.events.get(self.view.feed) {
+                if item["research"] == 1 {
+                    let clue = field(item, "clue").to_owned();
+                    self.recall_page(Page::Research, Some(&id))?;
+                    if !clue.is_empty() {
+                        self.recall_op(recall::Op::Compare(
+                            self.view
+                                .docs
+                                .iter()
+                                .position(|r| r["id"] == clue)
+                                .context("复查来源已变化")?,
+                        ))?;
+                    }
+                    return Ok(());
+                }
+                if item["source"] == "UNDO"
+                    && !self
+                        .old
+                        .db
+                        .prepare("SELECT 1 FROM records WHERE id=?")?
+                        .exists([&id])?
+                {
+                    self.old.message = "此项已撤回".into();
+                    return Ok(());
+                }
+            }
             return self.detail(&id);
         }
         if self.view.page == Page::Home && self.view.rows.is_empty() {

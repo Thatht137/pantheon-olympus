@@ -308,15 +308,25 @@ fn index_one(
         .execute(params![file_id,root_id,name,mtime,fingerprint,token])?;
     if state == "indexed" {
         crate::materials::observe(db, &file_id, path, &body)?;
+        crate::memory::observe(db, &file_id, path, &body)?;
     }
     Ok(Update::Indexed)
 }
 
 pub fn scan(db: &Connection, cancel: &AtomicBool, progress: impl Fn(usize)) -> Result<Value> {
+    scan_observed(db, cancel, progress, None)
+}
+
+pub(crate) fn scan_observed(
+    db: &Connection,
+    cancel: &AtomicBool,
+    progress: impl Fn(usize),
+    only: Option<&str>,
+) -> Result<Value> {
     writable(db)?;
     let roots = db
-        .prepare("SELECT id,path FROM roots ORDER BY path")?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .prepare("SELECT id,path FROM roots WHERE ?1 IS NULL OR (id=?1 AND id IN (SELECT root_id FROM review_sources)) ORDER BY path")?
+        .query_map([only], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let (mut processed, mut indexed, mut unchanged, mut errors, mut excluded_count) =
         (0usize, 0, 0, 0, 0);
@@ -356,10 +366,14 @@ pub fn scan(db: &Connection, cancel: &AtomicBool, progress: impl Fn(usize)) -> R
                 continue;
             }
         };
-        db.execute(
-            "UPDATE roots SET state='scanning',scan_token=?1 WHERE id=?2",
-            params![token, id],
-        )?;
+        if db.execute(
+            "UPDATE roots SET state='scanning',scan_token=?1 WHERE id=?2 AND
+             (?3 IS NULL OR id IN (SELECT root_id FROM review_sources))",
+            params![token, id, only],
+        )? == 0
+        {
+            continue;
+        }
         let mut walker = Walker {
             cancel,
             private: private_area(db)?,

@@ -69,17 +69,32 @@ pub fn remember(db: &Connection, id: &str, route: &str, anchor: &str, action: &s
         return Ok(());
     };
     let tx = db.unchecked_transaction()?;
+    pin_context(&tx, id, &title, route, anchor, action)?;
+    if action != "resume" {
+        activity(&tx, action, id, &title, anchor)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn pin_context(
+    db: &Connection,
+    id: &str,
+    title: &str,
+    route: &str,
+    anchor: &str,
+    action: &str,
+) -> Result<()> {
+    if db::is_demo(db) || preference(db, "history")?.as_deref() == Some("off") {
+        return Ok(());
+    }
     let machine = device();
-    tx.execute("INSERT INTO work_context(device,object_id,title,route,anchor,last_action,touched)
+    db.execute("INSERT INTO work_context(device,object_id,title,route,anchor,last_action,touched)
         VALUES(?1,?2,?3,?4,?5,?6,max(cast(unixepoch('subsec')*1000 AS INTEGER),ifnull((SELECT max(touched)+1 FROM work_context WHERE device=?1),0)))
         ON CONFLICT(device,object_id) DO UPDATE SET title=excluded.title,route=excluded.route,
         anchor=CASE WHEN excluded.anchor='' THEN work_context.anchor ELSE excluded.anchor END,
         last_action=excluded.last_action,touched=excluded.touched",
         params![machine,id,title,route,anchor,action])?;
-    if action != "resume" {
-        activity(&tx, action, id, &title, anchor)?;
-    }
-    tx.commit()?;
     Ok(())
 }
 
@@ -132,6 +147,16 @@ pub fn events(db: &Connection) -> Result<Vec<Value>> {
         out=rows(db,"SELECT r.id,r.title,e.kind AS source,e.date_value AS date FROM events e
             JOIN records r ON e.record_id=r.id WHERE e.date_value IS NOT NULL AND r.status!='archived'
             ORDER BY e.date_value DESC,e.rowid DESC LIMIT 24",[])?;
+    }
+    let mut alerts=crate::memory::clues(db,None)?.into_iter().take(4).map(|v|{
+        json!({"id":v["question"],"title":v["title"],"source":"REVISIT","anchor":v["assessment"],"touched":v["created"],"research":1,"clue":v["id"]})
+    }).collect::<Vec<_>>();
+    alerts.extend(rows(db,"SELECT q.record_id AS id,r.title,'REVIEW' AS source,q.revisit_on AS date,1 AS research,
+        q.blocker AS anchor FROM questions q JOIN records r ON q.record_id=r.id
+        WHERE q.revisit_on!='' AND q.revisit_on<=date('now','localtime') AND r.status='paused' ORDER BY q.revisit_on LIMIT 3",[])?);
+    if !alerts.is_empty() {
+        alerts.append(&mut out);
+        return Ok(alerts);
     }
     Ok(out)
 }

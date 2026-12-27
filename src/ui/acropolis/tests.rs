@@ -373,3 +373,124 @@ fn library_same_content_different_paths_and_persistent_focus() -> Result<()> {
     assert!(deck.current()["file_id"].is_string());
     Ok(())
 }
+
+#[test]
+fn research_home_compare_draft_and_resume() -> Result<()> {
+    use recall::{Input, Op};
+    for mouse in [false, true] {
+        let (db, _dir, id) = crate::memory::tests::lab()?;
+        let mut deck = dashboard(&db);
+        let home = render(&mut deck, 136, 31);
+        assert!(home.contains("同类设备出现，带宽未知"));
+        if mouse {
+            for _ in 0..2 {
+                click_hit(&mut deck, Hit::Select(Zone::Feed, 0));
+            }
+        } else {
+            press(&mut deck, Key::Tab);
+            press(&mut deck, Key::Tab);
+            press(&mut deck, Key::Enter);
+        }
+        assert_eq!(deck.view.page, Page::Research);
+        let t = render(&mut deck, 136, 31);
+        assert!(t.contains("示波器 1 台") && t.contains("第一次尝试") && t.contains("带宽未知"));
+        for (w, h) in [(80, 24), (112, 30), (136, 31), (144, 42), (180, 55)] {
+            snapshot(&format!("comparison-{w}x{h}"), &render(&mut deck, w, h));
+        }
+        if mouse {
+            click_hit(&mut deck, Hit::Act(Action::Recall(Op::Source)))
+        } else {
+            press(&mut deck, Key::Char('f'))
+        }
+        assert_eq!(deck.view.page, Page::Detail);
+        press(&mut deck, Key::Esc);
+        if mouse {
+            click_hit(
+                &mut deck,
+                Hit::Act(Action::Recall(Op::Form(Input::Attempt))),
+            )
+        } else {
+            press(&mut deck, Key::Char('b'))
+        }
+        let body = "先核对型号和带宽";
+        deck.handle(Event::Paste(body.into()))?;
+        press(&mut deck, Key::Esc);
+        press(&mut deck, Key::Down);
+        press(&mut deck, Key::Enter);
+        assert_eq!(deck.current()["draft"], body);
+        assert_eq!(deck.current()["tries"], 1);
+        press(&mut deck, Key::Char('b'));
+        if mouse {
+            render(&mut deck, 136, 31);
+            let r = deck.choices[0].0;
+            click(&mut deck, r.x, r.y);
+        } else {
+            press(&mut deck, Key::Enter)
+        }
+        assert_eq!(deck.current()["previous"], body);
+        assert_eq!(deck.current()["status"], "paused");
+        drop(deck);
+        files::scan(&db, &AtomicBool::new(false), |_| {})?;
+        let mut reopened = dashboard(&db);
+        assert_eq!(reopened.id(), id);
+        assert!(!reopened.events.iter().any(|r| r["source"] == "REVISIT"));
+        press(&mut reopened, Key::Enter);
+        assert_eq!(reopened.view.page, Page::Research);
+        assert_eq!(reopened.current()["previous"], body);
+        assert_eq!(array(&reopened.view.detail, "attempts").len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_edges_back_and_precision() -> Result<()> {
+    let db = fixture(0);
+    let note = ws::capture(&db, "复测是否可行？", "", "")?;
+    let mut deck = dashboard(&db);
+    deck.navigate(Page::Palace)?;
+    assert_eq!(deck.id(), note);
+    press(&mut deck, Key::Char('b'));
+    press(&mut deck, Key::Enter);
+    assert_eq!(deck.view.page, Page::Research);
+    let id = deck.id().to_owned();
+    for x in 0..11 {
+        let next = crate::memory::promote(&db, "", &format!("关联问题 {x}"))?;
+        crate::memory::add_link(&db, &id, &next, "启发", "同一原型")?;
+    }
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.id(), note);
+    press(&mut deck, Key::Enter);
+    assert_eq!(deck.id(), id);
+    assert!(render(&mut deck, 136, 31).contains("其余"));
+    for _ in 0..9 {
+        press(&mut deck, Key::Down)
+    }
+    let edge = deck.view.docs[9]["id"].clone();
+    snapshot("palace-edges", &render(&mut deck, 136, 31));
+    press(&mut deck, Key::Enter);
+    assert_eq!(edge, deck.id());
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.id(), id);
+    assert_eq!(deck.view.side, 9);
+    press(&mut deck, Key::F(2));
+    press(&mut deck, Key::Down);
+    press(&mut deck, Key::Down);
+    press(&mut deck, Key::Enter);
+    assert_eq!(deck.view.page, Page::Timeline);
+    assert_eq!(deck.id(), id);
+    let uid = deck.current()["uid"].clone();
+    for _ in 0..2 {
+        press(&mut deck, Key::Char(']'))
+    }
+    assert_eq!(deck.current()["uid"], uid);
+    snapshot("time-days", &render(&mut deck, 136, 31));
+    press(&mut deck, Key::Char('y'));
+    assert!(render(&mut deck, 136, 31).contains("年鉴"));
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.current()["uid"], uid);
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.id(), id);
+    assert_eq!(deck.view.page, Page::Palace);
+    assert_eq!(deck.view.side, 9);
+    Ok(())
+}

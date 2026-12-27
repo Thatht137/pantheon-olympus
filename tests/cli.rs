@@ -203,7 +203,7 @@ fn tools_are_isolated_in_demo() {
     let profiles = lab.ok("demo", &["prometheus", "星桥 传感 year:2027"]);
     assert!(!profiles["rows"].as_array().unwrap().is_empty());
     let report = lab.ok("demo", &["doctor"]);
-    assert_eq!(report["schema"], 8);
+    assert_eq!(report["schema"], 9);
     assert_eq!(report["cloud"], false);
     for args in [
         vec!["prometheus", "--source", "not-a-snapshot"],

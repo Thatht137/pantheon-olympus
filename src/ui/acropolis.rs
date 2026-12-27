@@ -6,6 +6,7 @@ mod interaction;
 mod layout;
 mod modal;
 mod project;
+mod recall;
 #[cfg(test)]
 mod tests;
 
@@ -107,6 +108,7 @@ enum Prompt {
     Associate,
     Destination,
     LocatePath,
+    Recall(recall::Input),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +116,7 @@ enum Action {
     Page(Page),
     Lens(Page),
     Archive(archive::Op),
+    Recall(recall::Op),
     Prompt(Prompt),
     Note,
     Register,
@@ -167,6 +170,7 @@ enum Modal {
         yes: bool,
     },
     NoteExit {
+        prompt: Prompt,
         draft: String,
         source: bool,
         pos: usize,
@@ -186,6 +190,7 @@ struct View {
     detail: Value,
     files_only: bool,
     shelf: archive::Shelf,
+    recall: recall::State,
 }
 
 impl View {
@@ -203,6 +208,7 @@ impl View {
             detail: Value::Null,
             files_only: false,
             shelf: archive::Shelf::default(),
+            recall: recall::State::default(),
         }
     }
     fn keep(&mut self, id: &str) {
@@ -240,6 +246,7 @@ struct Deck<'a> {
     events: Vec<Value>,
     stats: [usize; 5],
     pulse: monitor::pulse::Pulse,
+    observer: Option<crate::memory::Background>,
     git: Value,
     git_job: Option<JoinHandle<Result<Value>>>,
     stop: Arc<AtomicBool>,
@@ -277,6 +284,7 @@ impl<'a> Deck<'a> {
         }
         let mut deck = Self {
             pulse: monitor::pulse::Pulse::start(old.demo()),
+            observer: crate::memory::Background::start(db, old.name)?,
             old,
             view,
             stack: vec![],
@@ -379,6 +387,7 @@ impl<'a> Deck<'a> {
             }
             if matches!(self.view.page, Page::Home | Page::Projects)
                 || archive::local(self.view.page)
+                || recall::local(self.view.page)
             {
                 self.refresh()?;
             }
@@ -408,6 +417,8 @@ impl<'a> Deck<'a> {
             }
         } else if archive::local(self.view.page) {
             self.reload_archive()?;
+        } else if recall::local(self.view.page) {
+            self.reload_recall()?;
         }
         Ok(())
     }
@@ -423,6 +434,11 @@ impl<'a> Deck<'a> {
             self.old.tick()?;
         }
         let mut changed = old || updates;
+        if let Some(worker) = &mut self.observer {
+            if worker.check()? {
+                self.observer = None;
+            }
+        }
         if self.git_job.as_ref().is_some_and(|t| t.is_finished()) {
             self.git = self
                 .git_job
@@ -488,6 +504,9 @@ impl<'a> Deck<'a> {
         match self.view.page {
             Page::Home => self.home(f, grid),
             Page::Projects => self.project(f, grid),
+            Page::Research => self.research(f, grid),
+            Page::Palace => self.palace(f, grid),
+            Page::Timeline => self.timeline(f, grid),
             Page::Library => self.library(f, grid),
             Page::Museum => self.museum(f, grid),
             Page::Review => self.review(f, grid),

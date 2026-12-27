@@ -167,7 +167,7 @@ mod signal {
     }
 }
 
-struct Listener {
+pub(crate) struct Listener {
     path: PathBuf,
     single: bool,
     #[cfg(windows)]
@@ -175,7 +175,7 @@ struct Listener {
     stamp: Option<(u64, std::time::SystemTime)>,
 }
 impl Listener {
-    fn open(path: PathBuf, single: bool) -> Self {
+    pub(crate) fn open(path: PathBuf, single: bool) -> Self {
         Self {
             #[cfg(windows)]
             signal: if single {
@@ -189,8 +189,8 @@ impl Listener {
         }
     }
 
-    fn changed(&mut self) -> bool {
-        if self.single {
+    pub(crate) fn changed(&mut self) -> bool {
+        if self.single || cfg!(target_os = "linux") {
             let state = fs::symlink_metadata(&self.path)
                 .ok()
                 .and_then(|m| Some((m.len(), m.modified().ok()?)));

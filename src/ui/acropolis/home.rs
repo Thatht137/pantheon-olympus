@@ -262,7 +262,21 @@ impl Deck<'_> {
                 [l.ice(), l.gold(), l.panel(), l.panel()][j],
             );
         }
-        if self
+        if let Some(worker) = self
+            .observer
+            .as_ref()
+            .filter(|w| w.scanning.load(Ordering::Acquire))
+        {
+            cell(
+                f,
+                io,
+                w + 1,
+                4,
+                20,
+                &format!("IDX  {}", worker.processed.load(Ordering::Relaxed)),
+                l.good(),
+            )
+        } else if self
             .old
             .watch
             .as_ref()
