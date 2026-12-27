@@ -914,7 +914,7 @@ pub fn locate(db: &Connection, id: i64) -> Result<PathBuf> {
         .to_owned())
 }
 
-pub(super) fn located_file(db: &Connection, id: i64) -> Result<PathBuf> {
+pub(crate) fn located_file(db: &Connection, id: i64) -> Result<PathBuf> {
     writable(db)?;
     let (base, kind, parent, title, size, time): (String, String, String, String, u64, i64) = db
         .query_row(

@@ -1,4 +1,6 @@
 mod actions;
+mod archive;
+mod clipboard;
 mod home;
 mod interaction;
 mod layout;
@@ -102,12 +104,16 @@ enum Prompt {
     Next,
     Goal,
     Keyword,
+    Associate,
+    Destination,
+    LocatePath,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
     Page(Page),
     Lens(Page),
+    Archive(archive::Op),
     Prompt(Prompt),
     Note,
     Register,
@@ -179,6 +185,7 @@ struct View {
     docs: Vec<Value>,
     detail: Value,
     files_only: bool,
+    shelf: archive::Shelf,
 }
 
 impl View {
@@ -195,6 +202,7 @@ impl View {
             docs: vec![],
             detail: Value::Null,
             files_only: false,
+            shelf: archive::Shelf::default(),
         }
     }
     fn keep(&mut self, id: &str) {
@@ -239,6 +247,8 @@ struct Deck<'a> {
     choices: Vec<(Rect, usize)>,
     last_click: Option<(Hit, Instant)>,
     modal: Option<Modal>,
+    pending: Value,
+    confirm_scroll: usize,
     legacy: bool,
     return_adapter: Option<usize>,
     parked: Option<super::desk::Desk>,
@@ -280,6 +290,8 @@ impl<'a> Deck<'a> {
             choices: vec![],
             last_click: None,
             modal: None,
+            pending: Value::Null,
+            confirm_scroll: 0,
             legacy: false,
             return_adapter: None,
             parked: None,
@@ -365,7 +377,9 @@ impl<'a> Deck<'a> {
             if self.view.page.number() < PAGES.len() {
                 self.nav = self.view.page.number();
             }
-            if matches!(self.view.page, Page::Home | Page::Projects) {
+            if matches!(self.view.page, Page::Home | Page::Projects)
+                || archive::local(self.view.page)
+            {
                 self.refresh()?;
             }
         } else {
@@ -392,6 +406,8 @@ impl<'a> Deck<'a> {
             if self.view.page == Page::Projects {
                 self.load_docs()?;
             }
+        } else if archive::local(self.view.page) {
+            self.reload_archive()?;
         }
         Ok(())
     }
@@ -472,6 +488,9 @@ impl<'a> Deck<'a> {
         match self.view.page {
             Page::Home => self.home(f, grid),
             Page::Projects => self.project(f, grid),
+            Page::Library => self.library(f, grid),
+            Page::Museum => self.museum(f, grid),
+            Page::Review => self.review(f, grid),
             _ => self.results(f, grid),
         }
         self.chrome(f, grid);

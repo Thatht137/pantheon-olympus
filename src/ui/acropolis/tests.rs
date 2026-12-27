@@ -225,3 +225,151 @@ fn object_fifty_survives_navigation() {
     assert_eq!(deck.id(), id);
     assert_eq!(deck.view.pos, 49);
 }
+
+fn click_hit(deck: &mut Deck, hit: Hit) {
+    render(deck, 136, 31);
+    let rect = deck
+        .hits
+        .iter()
+        .find(|(_, h)| *h == hit)
+        .map(|(r, _)| *r)
+        .unwrap_or_else(|| panic!("找不到 {hit:?}"));
+    click(deck, rect.x, rect.y);
+}
+fn confirm_choice(deck: &mut Deck, mouse: bool) {
+    assert!(matches!(
+        deck.modal,
+        Some(Modal::Confirm { yes: false, .. })
+    ));
+    render(deck, 136, 31);
+    if mouse {
+        let rect = deck.choices.iter().find(|(_, i)| *i == 1).unwrap().0;
+        click(deck, rect.x, rect.y);
+    } else {
+        press(deck, Key::Right);
+        press(deck, Key::Enter);
+    }
+}
+
+#[test]
+fn certificates_search_review_return_export_undo() -> Result<()> {
+    use archive::Op;
+    for mouse in [false, true] {
+        let (db, temp, id, _) = crate::materials::tests::file_batch()?;
+        let mut deck = dashboard(&db);
+        shortcut(&mut deck, 'k');
+        input(&mut deck, if mouse { "国奖" } else { "SB25" });
+        assert_eq!(deck.view.page, Page::Search);
+        let case = deck
+            .view
+            .rows
+            .iter()
+            .position(|x| x["case"] == 1)
+            .context("未找到公示")?;
+        if mouse {
+            for _ in 0..2 {
+                click_hit(&mut deck, Hit::Select(Zone::Main, case))
+            }
+        } else {
+            for _ in 0..case {
+                press(&mut deck, Key::Down)
+            }
+            press(&mut deck, Key::Enter);
+        }
+        assert_eq!(deck.view.page, Page::Review);
+        assert_eq!(deck.view.detail["subject"], id);
+        assert!(deck.view.shelf.marks.is_empty());
+        for n in 0..2 {
+            if mouse {
+                click_hit(&mut deck, Hit::Act(Action::Archive(Op::Toggle(n))));
+            } else {
+                if n > 0 {
+                    press(&mut deck, Key::Down)
+                }
+                press(&mut deck, Key::Char(' '));
+            }
+        }
+        for (w, h) in [(80, 24), (112, 30), (136, 31), (144, 42), (180, 55)] {
+            let rendered = render(&mut deck, w, h);
+            assert!(rendered.contains("原件改动 0") && rendered.contains("一等奖"));
+            snapshot(&format!("evidence-{w}x{h}"), &rendered);
+        }
+        if mouse {
+            click_hit(&mut deck, Hit::Act(Action::Archive(Op::Choose(0))))
+        } else {
+            press(&mut deck, Key::Char('o'));
+            press(&mut deck, Key::Enter);
+        }
+        assert_eq!(deck.view.page, Page::Detail);
+        assert!(render(&mut deck, 136, 31).contains("公示.txt"));
+        press(&mut deck, Key::Esc);
+        assert_eq!(deck.view.shelf.marks.len(), 2);
+        if mouse {
+            click_hit(&mut deck, Hit::Act(Action::Archive(Op::Preview)))
+        } else {
+            press(&mut deck, Key::Enter)
+        }
+        assert_eq!(ws::stats(&db)?[3], 0);
+        confirm_choice(&mut deck, mouse);
+        assert_eq!(deck.view.page, Page::Museum);
+        assert_eq!(deck.id(), id);
+        assert_eq!(deck.current()["originals"], 3);
+        assert_eq!(deck.stats[3], 1);
+        for (w, h) in [(80, 24), (112, 30), (136, 31), (144, 42), (180, 55)] {
+            let rendered = render(&mut deck, w, h);
+            assert!(rendered.contains("2025") && rendered.contains("2024"));
+            snapshot(&format!("wall-{w}x{h}"), &rendered);
+        }
+        press(&mut deck, Key::Enter);
+        assert!(render(&mut deck, 136, 31).contains("国家级"));
+        press(&mut deck, Key::Esc);
+        press(&mut deck, Key::Char('d'));
+        if mouse {
+            click_hit(&mut deck, Hit::Act(Action::Archive(Op::Materials)))
+        } else {
+            press(&mut deck, Key::Char('w'))
+        }
+        confirm_choice(&mut deck, mouse);
+        let dest = temp.path().join("证书.md");
+        input(&mut deck, dest.to_str().unwrap());
+        assert!(!dest.exists());
+        confirm_choice(&mut deck, mouse);
+        assert_eq!(
+            fs::read_to_string(dest)?,
+            crate::materials::export_text(&db)?
+        );
+        press(&mut deck, Key::Char('z'));
+        confirm_choice(&mut deck, mouse);
+        assert_eq!(deck.stats[3], 0);
+        for name in ["001.bmp", "copy.bmp"] {
+            assert_eq!(
+                fs::read(temp.path().join("Documents").join(name))?,
+                b"BM\x00\x00example"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn library_same_content_different_paths_and_persistent_focus() -> Result<()> {
+    let (db, _tmp, _id, _) = crate::materials::tests::file_batch()?;
+    let mut deck = dashboard(&db);
+    deck.navigate(Page::Library)?;
+    let screen = render(&mut deck, 136, 31);
+    snapshot("library-paths", &screen);
+    assert!(screen.contains("同内容") && screen.contains("001.bmp"));
+    let id = deck.id().to_owned();
+    press(&mut deck, Key::Down);
+    assert_eq!(deck.id(), id);
+    assert!(field(deck.current(), "path").ends_with("copy.bmp"));
+    press(&mut deck, Key::Char(']'));
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.id(), id);
+    assert!(field(deck.current(), "path").ends_with("copy.bmp"));
+    press(&mut deck, Key::Char('f'));
+    press(&mut deck, Key::Enter);
+    assert!(field(deck.current(), "path").ends_with("001.bmp"));
+    assert!(deck.current()["file_id"].is_string());
+    Ok(())
+}

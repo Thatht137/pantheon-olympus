@@ -9,6 +9,9 @@ impl Prompt {
             Self::Next => l.t("记录停点", "Next step"),
             Self::Goal => l.t("当前目标", "Goal"),
             Self::Keyword => l.t("同义词  词语 = 别名", "Synonym  word = alias"),
+            Self::LocatePath => l.t("核对位置", "Check new location"),
+            Self::Destination => l.t("导出到", "Export to"),
+            Self::Associate => l.t("关联档案", "Link record"),
         }
     }
 }
@@ -33,7 +36,7 @@ impl Deck<'_> {
             Prompt::Query | Prompt::Filter => &self.view.query,
             Prompt::Next => field(self.current(), "next_step"),
             Prompt::Goal => field(self.current(), "goal"),
-            Prompt::Keyword => "",
+            Prompt::Keyword | Prompt::Associate | Prompt::Destination | Prompt::LocatePath => "",
         };
         self.modal = Some(Modal::Form {
             prompt,
@@ -96,6 +99,30 @@ impl Deck<'_> {
             ),
             l.t("/  查找    q  退出", "/  Search    q  Quit"),
         ];
+        match self.view.page {
+            Page::Library => lines.insert(
+                0,
+                l.t(
+                    "[ ]  分类    y  复制路径    Ctrl+P  原件操作",
+                    "[ ]  Browse    y  Copy path    Ctrl+P  Actions",
+                ),
+            ),
+            Page::Museum => lines.insert(
+                0,
+                l.t(
+                    "b  代表作    d  收录    w  清单    y  摘要    z  撤销核实",
+                    "b  Feature    d  Collect    w  Export    y  Copy    z  Undo",
+                ),
+            ),
+            Page::Review => lines.insert(
+                0,
+                l.t(
+                    "Space  勾选    g  操作    h  历史    z  撤销核实",
+                    "Space  Select    g  Actions    h  History    z  Undo",
+                ),
+            ),
+            _ => (),
+        }
         if self.view.page == Page::Search {
             lines.insert(0, l.t("Tab  档案与文件", "Tab  Records / files"));
         }
@@ -241,6 +268,7 @@ impl Deck<'_> {
         for page in PAGES {
             items.push((page.name(l).into(), Action::Page(page)));
         }
+        items.splice(0..0, self.archive_menu());
         self.menu(l.t("命令", "Commands"), items);
     }
 
@@ -290,6 +318,27 @@ impl Deck<'_> {
                 ws::remember(db, &id, "project", &self.anchor(), "EDIT")?;
                 self.refresh()?;
                 self.old.message = l.t("已保存", "Saved").into();
+            }
+            Prompt::Associate => self.lookup_target(text)?,
+            Prompt::Destination => self.export_destination(text)?,
+            Prompt::LocatePath => {
+                let v = files::inspect_location(
+                    db,
+                    field(&self.view.detail, "file_id"),
+                    std::path::Path::new(text),
+                )?;
+                let mut lines = vec![
+                    text.into(),
+                    format!("原件   {}", field(&v, "expected")),
+                    format!("此处   {}", field(&v, "actual")),
+                ];
+                if v["actual"] != v["expected"] {
+                    self.old.sheet("版本不同", lines, None, None);
+                } else {
+                    self.pending = v;
+                    lines.push("补记位置 1    原件改动 0".into());
+                    self.confirm("补记位置", lines, Action::Archive(archive::Op::AcceptPath));
+                }
             }
             Prompt::Keyword => {
                 let (a, b) = text.split_once('=').context("词语 = 别名")?;
@@ -402,6 +451,12 @@ impl Deck<'_> {
             }
             Modal::Confirm { action, yes, .. } => match k {
                 Some(Key::Esc) => return Ok(()),
+                Some(Key::Up) => self.confirm_scroll = self.confirm_scroll.saturating_sub(1),
+                Some(Key::Down) => self.confirm_scroll = self.confirm_scroll.saturating_add(1),
+                Some(Key::PageUp) => self.confirm_scroll = self.confirm_scroll.saturating_sub(10),
+                Some(Key::PageDown) => self.confirm_scroll = self.confirm_scroll.saturating_add(10),
+                Some(Key::Home) => self.confirm_scroll = 0,
+                Some(Key::End) => self.confirm_scroll = usize::MAX,
                 Some(Key::Enter) => {
                     if *yes {
                         return self.direct(*action);
@@ -517,10 +572,28 @@ impl Deck<'_> {
                 title, lines, yes, ..
             } => {
                 let r = l.popup(f, area, title, 86, 18);
-                for (i, txt) in lines
+                let content = lines
                     .iter()
                     .flat_map(|s| wrap(s, r.width))
-                    .take(r.height.saturating_sub(2) as usize)
+                    .collect::<Vec<_>>();
+                let n = r.height.saturating_sub(2) as usize;
+                let total = content.len();
+                self.confirm_scroll = self.confirm_scroll.min(total.saturating_sub(n));
+                if total > n {
+                    cell(
+                        f,
+                        r,
+                        37,
+                        r.height.saturating_sub(1),
+                        r.width,
+                        &format!("↑↓   {}/{}", self.confirm_scroll + n, total),
+                        l.soft(),
+                    );
+                }
+                for (i, txt) in content
+                    .into_iter()
+                    .skip(self.confirm_scroll)
+                    .take(n)
                     .enumerate()
                 {
                     cell(f, r, 0, i as u16, r.width, &txt, l.panel());

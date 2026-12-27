@@ -306,6 +306,9 @@ fn index_one(
          root_id=excluded.root_id,state='available',last_seen=CURRENT_TIMESTAMP,
          mtime_ns=excluded.mtime_ns,fingerprint=excluded.fingerprint,scan_token=excluded.scan_token")?
         .execute(params![file_id,root_id,name,mtime,fingerprint,token])?;
+    if state == "indexed" {
+        crate::materials::observe(db, &file_id, path, &body)?;
+    }
     Ok(Update::Indexed)
 }
 
@@ -415,9 +418,10 @@ pub fn scan(db: &Connection, cancel: &AtomicBool, progress: impl Fn(usize)) -> R
         let tx = immediate(db)?;
         ensure!(tx.execute("UPDATE roots SET state=?1,last_scan=CURRENT_TIMESTAMP WHERE id=?2 AND scan_token=?3",
             params![state,id,token])? == 1, "索引根已变更，请重试");
-        if !cancelled {
+        if !cancelled && failures == 0 {
+            crate::materials::bind_sources(&tx, &id)?;
             tx.execute("UPDATE locations SET state=?1 WHERE root_id=?2 AND scan_token!=?3 AND state!='changed'",
-                params![if failures>0 {"offline"} else {"missing"},id,token])?;
+                params!["missing",id,token])?;
         }
         tx.execute("UPDATE evidence SET review_state='stale' WHERE file_id IN
             (SELECT file_id FROM locations WHERE root_id=?1 AND state='changed')

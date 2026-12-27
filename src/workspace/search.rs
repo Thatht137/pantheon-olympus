@@ -8,26 +8,25 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
         "请填写 1 到 200 字"
     );
     if files_only {
-        let page = if db::is_demo(db) {
-            let rows=rows(db,"SELECT l.path,l.file_id,id FROM locations l JOIN record_files a ON l.file_id=a.file_id
-                JOIN records r ON r.id=a.record_id WHERE instr(lower(l.path),lower(?)) ORDER BY l.path LIMIT 200",[q])?;
-            return Ok(rows
-                .into_iter()
-                .map(|mut r| {
-                    r["title"] = r["path"].clone();
-                    r["kind"] = json!("file");
-                    r
-                })
-                .collect());
-        } else {
-            files::inventory::list(db, q, 0, 300)?
-        };
-        let mut out = page["rows"].as_array().cloned().unwrap_or_default();
-        for f in &mut out {
-            f["item_id"] = f["id"].clone();
-            f["id"] = json!(format!("item:{}", f["id"]));
-            f["kind"] = json!("file");
-            f["reason"] = json!("路径");
+        let mut out=rows(db,"SELECT l.path,l.file_id,f.id,r.title,'file' AS kind,l.state,'原件路径' AS reason
+            FROM locations l JOIN files f ON l.file_id=f.id JOIN records r ON f.id=r.id
+            WHERE instr(lower(l.path),lower(?)) AND l.state!='changed' ORDER BY l.path COLLATE NOCASE LIMIT 300",[q])?;
+        if !db::is_demo(db) {
+            let page = files::inventory::list(db, q, 0, 300)?;
+            let seen = out
+                .iter()
+                .map(|r| r["path"].clone())
+                .collect::<std::collections::HashSet<_>>();
+            for mut file in page["rows"].as_array().cloned().unwrap_or_default() {
+                if seen.contains(&file["path"]) {
+                    continue;
+                }
+                file["item_id"] = file["id"].clone();
+                file["id"] = json!(format!("item:{}", file["id"]));
+                file["kind"] = json!("file");
+                file["reason"] = json!("路径");
+                out.push(file);
+            }
         }
         return Ok(out);
     }
@@ -66,6 +65,9 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
             }
             _ => {
                 let mut text = word.to_ascii_lowercase();
+                if text == "国奖" {
+                    text = "国家级".to_owned();
+                }
                 let plain_year = text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit());
                 if !plain_year {
                     text = db
@@ -143,6 +145,10 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
     for mut group in catalog::drafts::groups(db, q)? {
         group["reason"] = json!("材料组");
         results.push(group);
+    }
+    results.extend(crate::materials::matches(db, q)?);
+    if results.is_empty() && !db::is_demo(db) && !q.contains(':') {
+        return find(db, q, true);
     }
     Ok(results)
 }

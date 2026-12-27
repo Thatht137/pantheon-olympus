@@ -75,7 +75,9 @@ impl Deck<'_> {
     }
     pub(super) fn select_result(&mut self) -> Result<()> {
         self.view.scroll = 0;
-        self.view.detail = if self.current()["suggestion"] == 1 {
+        self.view.detail = if self.current()["case"] == 1 {
+            crate::materials::check(self.old.db, self.id(), None)?
+        } else if self.current()["suggestion"] == 1 {
             catalog::drafts::detail(self.old.db, self.current())?
         } else if self.view.page == Page::Search
             && !self.id().is_empty()
@@ -112,6 +114,9 @@ impl Deck<'_> {
         self.focus(order[(i + if reverse { order.len() - 1 } else { 1 }) % order.len()])
     }
     fn select(&mut self, zone: Zone, index: usize) -> Result<()> {
+        if archive::local(self.view.page) {
+            return self.archive_select(zone, index);
+        }
         let view = &mut self.view;
         match zone {
             Zone::Feed => view.feed = index,
@@ -134,10 +139,13 @@ impl Deck<'_> {
         }
         Ok(())
     }
-    fn move_by(&mut self, zone: Zone, step: isize) -> Result<()> {
+    pub(super) fn move_by(&mut self, zone: Zone, step: isize) -> Result<()> {
         let v = &self.view;
         let (index, count) = match zone {
             Zone::Feed => (v.feed, self.events.len()),
+            Zone::Nav if v.page == Page::Review => (v.pos, v.rows.len()),
+            Zone::Nav if matches!(v.page, Page::Library | Page::Museum) => (v.side, v.docs.len()),
+            Zone::Main if v.page == Page::Review => (v.side, array(&v.detail, "fields").len()),
             Zone::Nav if v.page != Page::Projects => (self.nav, PAGES.len()),
             Zone::Main if v.page == Page::Projects => (v.side, project::BUTTONS + v.docs.len()),
             Zone::Main if v.page == Page::Home && v.rows.is_empty() => (v.pos, 3),
@@ -212,10 +220,7 @@ impl Deck<'_> {
     }
     fn viewpoint(&mut self) -> Result<()> {
         let l = self.old.look;
-        if !self.id().is_empty()
-            && !self.id().starts_with("item:")
-            && !self.id().starts_with("draft:")
-        {
+        if !self.id().is_empty() && !self.id().contains(':') {
             self.menu(
                 l.t("视角", "View"),
                 [Page::Library, Page::Museum, Page::Timeline, Page::Palace]
@@ -288,6 +293,9 @@ impl Deck<'_> {
             if !self.legacy && self.old.desk.is_none() {
                 self.refresh()?;
             }
+            return Ok(());
+        }
+        if self.archive_key(k)? {
             return Ok(());
         }
         let zone = self.view.zone;

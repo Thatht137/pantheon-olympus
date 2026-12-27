@@ -139,7 +139,7 @@ pub fn events(db: &Connection) -> Result<Vec<Value>> {
 pub fn stats(db: &Connection) -> Result<[usize; 5]> {
     Ok(db.query_row("SELECT count(*),coalesce(sum(kind IN ('experiment','study','discovery')),0),
         (SELECT coalesce(sum(files),0) FROM inventory_sources)+(SELECT count(*) FROM files),
-        coalesce(sum(kind IN ('award','achievement','experience','exhibit')),0),
+        (SELECT count(*) FROM certified_works),
         coalesce(sum(status='paused'),0) FROM records WHERE kind NOT IN ('file','plan') AND status!='archived'",
         [],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?]))?)
 }

@@ -7,10 +7,10 @@ impl Deck<'_> {
         let l = self.old.look;
         match a {
             Action::Page(page) => self.navigate(page)?,
+            Action::Archive(op) => self.archive_op(op)?,
+            Action::Lens(page) if archive::local(page) => self.archive_page(page, Some(&id))?,
             Action::Lens(page) => {
                 let section = match page {
-                    Page::Library => Section::Library,
-                    Page::Museum => Section::Museum,
                     Page::Timeline => Section::Timeline,
                     _ => Section::Palace,
                 };
@@ -149,7 +149,7 @@ impl Deck<'_> {
         let id = self.id().to_owned();
         let r = if self.current()["suggestion"] == 1 {
             catalog::drafts::detail(self.old.db, self.current())?
-        } else if id.is_empty() || id.starts_with("item:") {
+        } else if id.is_empty() || id.contains(':') {
             Value::Null
         } else {
             catalog::get_record(self.old.db, &id)?
@@ -202,18 +202,10 @@ impl Deck<'_> {
             }
             Page::Projects => self.project_page(&current)?,
             Page::Research => self.legacy_page(Section::Research)?,
-            Page::Library => self.legacy_page(Section::Library)?,
-            Page::Museum => self.legacy_page(Section::Museum)?,
+            Page::Library | Page::Museum | Page::Review => self.archive_page(page, None)?,
             Page::Palace => self.legacy_page(Section::Palace)?,
             Page::Timeline => self.legacy_page(Section::Timeline)?,
             Page::Monitor => self.old.open_desk(super::super::desk::Page::Processes)?,
-            Page::Review => {
-                let mut v = View::new(Page::Review, catalog::drafts::groups(self.old.db, "")?);
-                for group in &mut v.rows {
-                    group["reason"] = json!("本机分组");
-                }
-                self.switch(v);
-            }
             Page::Search => self.form(Prompt::Query),
             Page::Detail => self.detail(&current)?,
         }
@@ -238,6 +230,9 @@ impl Deck<'_> {
 
     pub(super) fn open_selected(&mut self) -> Result<()> {
         let id = self.id().to_owned();
+        if self.current()["case"] == 1 {
+            return self.archive_page(Page::Review, Some(&id));
+        }
         if self.current()["kind"] == "project" {
             if self.old.featured.as_ref().is_some_and(|(v, _, _)| v == &id)
                 && self.view.page == Page::Projects
@@ -256,6 +251,9 @@ impl Deck<'_> {
     }
 
     pub(super) fn enter(&mut self) -> Result<()> {
+        if archive::local(self.view.page) {
+            return self.archive_enter();
+        }
         if self.view.zone == Zone::Nav {
             if self.view.page == Page::Projects {
                 self.view.zone = Zone::Main;

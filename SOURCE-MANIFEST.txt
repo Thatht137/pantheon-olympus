@@ -32,6 +32,7 @@ migrations/004_inventory.sql
 migrations/005_collections.sql
 migrations/006_updates.sql
 migrations/007_workspace.sql
+migrations/008_materials.sql
 scripts/acropolis.py
 scripts/benchmark.py
 scripts/connect.ps1
@@ -63,6 +64,11 @@ src/harness/protocol.rs
 src/harness/tests.rs
 src/journal.rs
 src/main.rs
+src/materials.rs
+src/materials/library.rs
+src/materials/review.rs
+src/materials/showcase.rs
+src/materials/tests.rs
 src/model.rs
 src/model/client.rs
 src/model/tests.rs
@@ -77,6 +83,10 @@ src/prometheus/tests.rs
 src/ui.rs
 src/ui/acropolis.rs
 src/ui/acropolis/actions.rs
+src/ui/acropolis/archive.rs
+src/ui/acropolis/archive/commands.rs
+src/ui/acropolis/archive/screens.rs
+src/ui/acropolis/clipboard.rs
 src/ui/acropolis/home.rs
 src/ui/acropolis/interaction.rs
 src/ui/acropolis/layout.rs

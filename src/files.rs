@@ -326,6 +326,86 @@ fn find_path(
     Ok((target, json!({"path":display,"original":opened}), item))
 }
 
+pub(crate) fn inspect_location(db: &Connection, id: &str, candidate: &Path) -> Result<Value> {
+    writable(db)?;
+    validate_components(candidate)?;
+    ensure!(candidate.is_absolute(), "请填写已授权目录中的绝对路径");
+    let expected: String =
+        db.query_row("SELECT content_hash FROM files WHERE id=?", [id], |r| {
+            r.get(0)
+        })?;
+    let authorized = crate::catalog::rows(
+        db,
+        "SELECT id,path FROM roots ORDER BY length(path) DESC",
+        [],
+    )?;
+    let row = authorized
+        .iter()
+        .find(|r| in_scope(candidate, Path::new(r["path"].as_str().unwrap_or(""))))
+        .context("此位置不在已授权范围")?;
+    let root = validate_root(db, Path::new(row["path"].as_str().context("缺少目录")?))?;
+    let parent = trusted_directory(candidate.parent().context("缺少父目录")?)?;
+    let path = parent.join(candidate.file_name().context("缺少文件名")?);
+    let relative = path.strip_prefix(&root).context("位置越界")?;
+    ensure!(
+        !relative.components().any(|c| excluded(c.as_os_str()))
+            && !private_area(db)?.is_some_and(|d| in_scope(&path, &d)),
+        "此位置已排除"
+    );
+    let _guard = platform::guard_directory(&parent)?;
+    let mut file = checked_file(&path)?;
+    let fingerprint = platform::fingerprint(&file)?;
+    let mtime = modified(&file.metadata()?)?;
+    let (actual, _) = scanner::digest(&mut file, false, &AtomicBool::new(false))?;
+    Ok(
+        json!({"id":id,"root":row["id"],"path":path,"actual":actual,"expected":expected,"mtime":mtime,"fingerprint":fingerprint}),
+    )
+}
+
+pub(crate) fn accept_location(db: &Connection, preview: &Value) -> Result<()> {
+    let tx = immediate(db)?;
+    let path = preview["path"].as_str().context("路径为空")?;
+    let id = preview["id"].as_str().context("没有原始记录")?;
+    ensure!(
+        preview["actual"] == preview["expected"]
+            && inspect_location(&tx, id, Path::new(path))? == *preview,
+        "内容或位置有变化，请重新核对"
+    );
+    tx.execute(
+        "UPDATE locations SET state='changed' WHERE path=?1 AND file_id!=?2 AND state!='changed'",
+        [path, id],
+    )?;
+    tx.execute("INSERT INTO locations(file_id,root_id,path,mtime_ns,fingerprint,scan_token)
+        VALUES(?,?,?,?,?,'manual') ON CONFLICT(file_id,path) DO UPDATE SET
+         root_id=excluded.root_id,state='available',last_seen=CURRENT_TIMESTAMP,mtime_ns=excluded.mtime_ns,
+         fingerprint=excluded.fingerprint,scan_token=excluded.scan_token",
+        params![id,preview["root"].as_str(),path,preview["mtime"].as_i64(),preview["fingerprint"].as_str()])?;
+    crate::workspace::activity(&tx, "LINK", id, "核对位置", path)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_source(db: &Connection, id: &str, selected: &str) -> Result<()> {
+    ensure!(!crate::db::is_demo(db), "演示只读");
+    #[cfg(windows)]
+    let selected = &*selected.replace('/', "\\");
+    let (base, hash): (String, String) = db.query_row(
+        "SELECT r.path,f.content_hash FROM locations l
+        JOIN roots r ON l.root_id=r.id JOIN files f ON f.id=l.file_id
+        WHERE f.id=? AND l.path=? AND l.state='available'",
+        [id, selected],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let path = Path::new(selected);
+    let root = trusted_directory(Path::new(&base))?;
+    let parent = trusted_directory(path.parent().context("缺少父目录")?)?;
+    ensure!(in_scope(&parent, &root), "材料不在授权目录中");
+    let mut file = checked_file(path)?;
+    let (current, _) = scanner::digest(&mut file, false, &AtomicBool::new(false))?;
+    ensure!(hash == current, "材料已改变，请重新扫描");
+    Ok(())
+}
+
 pub fn open(db: &Connection, id: &str, original: bool) -> Result<Value> {
     open_at(db, id, original, None)
 }
