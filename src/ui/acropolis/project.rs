@@ -218,12 +218,18 @@ impl Deck<'_> {
                     )
                 } else {
                     let file = &self.view.docs[index - BUTTONS];
-                    (icons::PAGE, field(file, "title"))
+                    (
+                        icons::PAGE,
+                        file["short_path"]
+                            .as_str()
+                            .unwrap_or_else(|| field(file, "title")),
+                    )
                 };
                 if active {
                     line(f, r, y, style)
                 }
-                cell(f, r, 1, y, r.width, &format!("{icon}  {text}"), style);
+                let label = path(text, r.width.saturating_sub(5));
+                cell(f, r, 1, y, r.width, &format!("{icon}  {label}"), style);
                 self.hit(part(r, 0, y, r.width, 1), Hit::Select(Zone::Main, index));
             }
         }

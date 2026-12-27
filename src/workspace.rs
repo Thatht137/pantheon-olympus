@@ -170,9 +170,54 @@ pub fn projects(db: &Connection, all: bool) -> Result<Vec<Value>> {
     Ok(items)
 }
 
+// 同名文件只补相异的目录，跳转仍用完整路径。
+fn distinguish_files(rows: &mut [Value], key: &str) {
+    let mut groups = std::collections::HashMap::<_, Vec<_>>::new();
+    for row in rows {
+        let Some(path) = row[key].as_str().map(Path::new).filter(|p| p.is_absolute()) else {
+            continue;
+        };
+        if let Some(name) = path.file_name() {
+            let owner = row["id"].as_str().unwrap_or_default().to_owned();
+            groups
+                .entry((owner, name.to_owned()))
+                .or_default()
+                .push(row);
+        }
+    }
+    for group in groups.into_values().filter(|g| g.len() > 1) {
+        let file = Path::new(group[0][key].as_str().unwrap());
+        let base = file
+            .ancestors()
+            .skip(1)
+            .find(|dir| {
+                group
+                    .iter()
+                    .all(|r| Path::new(r[key].as_str().unwrap()).starts_with(dir))
+            })
+            .map(Path::to_owned);
+        for row in group {
+            let path = Path::new(row[key].as_str().unwrap());
+            let short = base
+                .as_ref()
+                .and_then(|dir| path.strip_prefix(dir).ok())
+                .unwrap_or(path);
+            row["short_path"] = json!(short);
+        }
+    }
+}
+
 pub fn events(db: &Connection) -> Result<Vec<Value>> {
     let mut out=rows(db,"SELECT a.seq,a.object_id AS id,a.label AS title,a.source,a.happened AS touched,a.target AS anchor,r.kind
         FROM activities a LEFT JOIN records r ON r.id=a.object_id WHERE a.undone=0 ORDER BY a.seq DESC LIMIT 64",[])?;
+    out.dedup_by(|older, newer| {
+        older["source"] == "OPEN"
+            && newer["source"] == "OPEN"
+            && older["id"] == newer["id"]
+            && older["anchor"] != ""
+            && older["anchor"] == newer["anchor"]
+    });
+    distinguish_files(&mut out, "anchor");
     if out.is_empty() {
         out=rows(db,"SELECT r.id,r.title,e.kind AS source,e.date_value AS date FROM events e
             JOIN records r ON e.record_id=r.id WHERE e.date_value IS NOT NULL AND r.status!='archived'
@@ -246,6 +291,7 @@ pub fn docs(db: &Connection, id: &str, anchor: &str) -> Result<Vec<Value>> {
     let mut unique = std::collections::HashSet::new();
     docs.extend(originals);
     docs.retain(|r| unique.insert(r["path"].to_string()));
+    distinguish_files(&mut docs, "path");
     Ok(docs)
 }
 

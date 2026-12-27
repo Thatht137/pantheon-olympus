@@ -547,14 +547,15 @@ impl Deck<'_> {
                 cell(f, a, 12, y, 11, field(e, "source"), style);
                 let anchor = field(e, "anchor");
                 let target = std::path::Path::new(anchor);
-                let result = if target.is_absolute()
+                let file = target.is_absolute()
                     && matches!(
                         field(e, "source"),
                         "OPEN" | "EDIT" | "LINK" | "NOTE" | "FOLDER"
-                    ) {
-                    target
-                        .file_name()
-                        .and_then(|s| s.to_str())
+                    );
+                let result = if file {
+                    e["short_path"]
+                        .as_str()
+                        .or_else(|| target.file_name().and_then(|s| s.to_str()))
                         .unwrap_or(anchor)
                 } else {
                     anchor
@@ -574,13 +575,17 @@ impl Deck<'_> {
                     style,
                 );
                 if split < a.width {
+                    let mut result = result.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if file {
+                        result = path(&result, a.width - split);
+                    }
                     cell(
                         f,
                         a,
                         split,
                         y,
                         a.width - split,
-                        &result.split_whitespace().collect::<Vec<_>>().join(" "),
+                        &result,
                         if selected { style } else { l.soft() },
                     );
                 }

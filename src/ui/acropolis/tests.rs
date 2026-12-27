@@ -1189,6 +1189,77 @@ fn empty_busy_and_conflicting_sources_stay_quiet() -> Result<()> {
 }
 
 #[test]
+fn home_groups_only_consecutive_opens_of_the_same_document() -> Result<()> {
+    let db = fixture(2);
+    let first = std::env::temp_dir().join("初测").join("01.txt");
+    let other = std::env::temp_dir().join("复测").join("01.txt");
+    let one = first.to_str().unwrap();
+    let two = other.to_str().unwrap();
+    for (id, path) in [
+        ("proj0", one),
+        ("proj1", one),
+        ("proj1", two),
+        ("proj1", one),
+    ] {
+        ws::remember(&db, id, "project", path, "OPEN")?;
+    }
+    ws::project_setting(&db, "proj1", "next_step", "核对测点", Some(one))?;
+    for _ in 0..3 {
+        ws::remember(&db, "proj1", "project", one, "OPEN")?;
+    }
+    let mut d = dashboard(&db);
+    let home = render(&mut d, 136, 31);
+    let feed = home.lines().skip(23).take(6).collect::<String>();
+    assert!(feed.contains("核对测点") && feed.contains("合成项目00"));
+    assert!(feed.contains("初测") && feed.contains("复测"));
+    assert_eq!(d.events.len(), 6);
+    assert_eq!(d.events[0]["seq"], 8);
+    assert_eq!(d.events[1]["source"], "NEXT");
+    assert_eq!(d.events[3]["anchor"], two);
+    assert_eq!(d.events[4]["id"], "proj1");
+    assert_eq!(d.events[5]["id"], "proj0");
+    assert_eq!(crate::memory::timeline(&db, 2, "")?.len(), 8);
+    snapshot("home-repeat-open-136x31", &home);
+    Ok(())
+}
+
+#[test]
+fn project_distinguishes_same_named_files_without_changing_their_anchors() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("回声");
+    let first = root.join("初测").join("步骤.md");
+    let other = root.join("复测").join("步骤.md");
+    for p in [&first, &other] {
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(p, "核对读数")?;
+    }
+    fs::write(root.join("记录.md"), "保留原始读数")?;
+    let db = fixture(0);
+    let project = crate::register(&db, &root)?;
+    files::scan(&db, &AtomicBool::new(false), |_| {})?;
+    let id = field(&project, "id");
+    for p in [&first, &other, &other] {
+        ws::remember(&db, id, "project", p.to_str().unwrap(), "OPEN")?;
+    }
+    let mut d = dashboard(&db);
+    assert_eq!(d.events.len(), 2);
+    press(&mut d, Key::Enter);
+    let page = render(&mut d, 136, 31);
+    for p in [&first, &other] {
+        assert!(page.contains(p.strip_prefix(&root)?.to_str().unwrap()));
+    }
+    assert_eq!(d.doc().unwrap()["path"], other.to_str().unwrap());
+    assert_eq!(d.doc().unwrap()["title"], "步骤.md");
+    press(&mut d, Key::Esc);
+    press(&mut d, Key::Tab);
+    press(&mut d, Key::Tab);
+    press(&mut d, Key::Down);
+    press(&mut d, Key::Enter);
+    assert_eq!(d.doc().unwrap()["path"], first.to_str().unwrap());
+    Ok(())
+}
+
+#[test]
 fn activities_reopen_the_selected_document_and_keep_the_feed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("回声");
