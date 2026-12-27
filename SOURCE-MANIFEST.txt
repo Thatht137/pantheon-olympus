@@ -30,6 +30,7 @@ migrations/002_files.sql
 migrations/003_extensions.sql
 migrations/004_inventory.sql
 migrations/005_collections.sql
+migrations/006_updates.sql
 scripts/benchmark.py
 scripts/connect.ps1
 scripts/package.py
@@ -38,6 +39,7 @@ scripts/snapshot.py
 scripts/terminal.py
 src/brand.rs
 src/catalog.rs
+src/catalog/drafts.rs
 src/catalog/edit.rs
 src/catalog/report.rs
 src/catalog/tests.rs
@@ -48,6 +50,7 @@ src/files.rs
 src/files/extract.rs
 src/files/inventory.rs
 src/files/inventory/tests.rs
+src/files/inventory/watch.rs
 src/files/operations.rs
 src/files/recognize.ps1
 src/files/platform.rs

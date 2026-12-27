@@ -252,7 +252,7 @@ fn find_path(
     id: &str,
     original: bool,
     selected: Option<&str>,
-) -> Result<(PathBuf, Value)> {
+) -> Result<(PathBuf, Value, Option<PathBuf>)> {
     if !original && !crate::db::is_demo(db) {
         let project = db
             .query_row(
@@ -269,7 +269,7 @@ fn find_path(
             let path = Path::new(&dir);
             ensure!(path.is_absolute(), "项目路径无效");
             let folder = inventory::project_folder(db, path)?;
-            return Ok((folder, json!({"path":dir,"original":false})));
+            return Ok((folder, json!({"path":dir,"original":false}), None));
         }
     }
     let (stored, base, hash) = db
@@ -322,7 +322,8 @@ fn find_path(
     } else {
         Path::new(&stored).parent().context("路径缺少父目录")?
     };
-    Ok((target, json!({"path":display,"original":opened})))
+    let item = (!opened && metadata.is_file()).then_some(path);
+    Ok((target, json!({"path":display,"original":opened}), item))
 }
 
 pub fn open(db: &Connection, id: &str, original: bool) -> Result<Value> {
@@ -330,23 +331,41 @@ pub fn open(db: &Connection, id: &str, original: bool) -> Result<Value> {
 }
 
 pub fn open_at(db: &Connection, id: &str, original: bool, selected: Option<&str>) -> Result<Value> {
-    let (target, result) = find_path(db, id, original, selected)?;
-    launch(&target)?;
+    let (target, result, item) = find_path(db, id, original, selected)?;
+    launch(&target, item.as_deref())?;
     Ok(result)
 }
 
 pub fn locate_inventory(db: &Connection, id: i64) -> Result<()> {
-    launch(&inventory::locate(db, id)?)
+    let item = inventory::located_file(db, id)?;
+    launch(item.parent().context("文件位置无效")?, Some(&item))
 }
 
-fn launch(target: &Path) -> Result<()> {
+fn launch(target: &Path, item: Option<&Path>) -> Result<()> {
     #[cfg(windows)]
     let launcher = PathBuf::from(std::env::var_os("SystemRoot").context("找不到系统目录")?)
         .join("explorer.exe");
     #[cfg(not(windows))]
     let launcher = Path::new("/usr/bin/xdg-open");
-    Command::new(launcher)
-        .arg(target)
+    let mut command = Command::new(launcher);
+    #[cfg(windows)]
+    if let Some(path) = item {
+        use std::os::windows::process::CommandExt;
+        validate_components(path)?;
+        ensure!(
+            path.is_absolute() && path.parent() == Some(target),
+            "文件位置无效"
+        );
+        command.raw_arg(format!("/select,\"{}\"", text(path)?));
+    } else {
+        command.arg(target);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = item;
+        command.arg(target);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

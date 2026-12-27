@@ -1,3 +1,4 @@
+pub mod drafts;
 mod edit;
 mod report;
 #[cfg(test)]

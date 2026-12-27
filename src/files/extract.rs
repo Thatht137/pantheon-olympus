@@ -47,7 +47,7 @@ fn target(db: &Connection, record: &str, file: Option<&str>) -> Result<Target> {
 }
 
 fn checked(db: &Connection, t: &Target) -> Result<PathBuf> {
-    let (path, meta) = find_path(db, &t.record, true, Some(&t.stored))?;
+    let (path, meta, _) = find_path(db, &t.record, true, Some(&t.stored))?;
     ensure!(meta["original"] == true, "无法读取原件");
     Ok(path)
 }

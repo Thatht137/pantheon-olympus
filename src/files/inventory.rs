@@ -4,15 +4,18 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Local, Utc};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Statement};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     fs::{self, File, Metadata, ReadDir},
     io,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+
+pub mod watch;
 
 const MARKER: &str = ".olympusignore";
 
@@ -310,7 +313,7 @@ struct Folder {
     path: PathBuf,
     _guard: File,
     entries: ReadDir,
-    id: Option<i64>,
+    id: Option<usize>,
 }
 
 impl Folder {
@@ -351,27 +354,133 @@ impl Totals {
     }
 }
 
+struct Pending {
+    title: String,
+    size: u64,
+    mtime: i64,
+    replaced: Option<i64>,
+}
+
+struct Directory {
+    path: String,
+    id: Option<i64>,
+    old: HashMap<String, (i64, u64, i64)>,
+    pending: Vec<Pending>,
+}
+
 struct Writer<'a> {
-    source: i64,
-    directories: Statement<'a>,
-    items: Statement<'a>,
+    db: &'a Connection,
+    unseen: HashMap<PathBuf, i64>,
+    folders: Vec<Directory>,
     totals: Totals,
 }
 
 impl Writer<'_> {
-    fn directory(&mut self, path: &Path) -> Result<i64> {
-        Ok(self.directories.insert(params![self.source, text(path)?])?)
+    fn directory(&mut self, path: &Path) -> Result<usize> {
+        let id = self.unseen.remove(path);
+        let mut old = HashMap::new();
+        if let Some(key) = id {
+            let mut stmt = self.db.prepare_cached(
+                "SELECT id,title,size,modified_ns FROM inventory_items WHERE directory_id=?",
+            )?;
+            let mut items = stmt.query([key])?;
+            while let Some(row) = items.next()? {
+                old.insert(row.get(1)?, (row.get(0)?, row.get(2)?, row.get(3)?));
+            }
+        }
+        self.folders.push(Directory {
+            path: text(path)?.to_owned(),
+            id,
+            old,
+            pending: Vec::new(),
+        });
+        Ok(self.folders.len() - 1)
     }
 
-    fn file(&mut self, dir: i64, name: &OsStr, meta: &Metadata, mtime: i64) -> Result<()> {
-        self.items.execute(params![
-            dir,
-            name.to_str().context("文件名无效")?,
-            meta.len(),
-            mtime
-        ])?;
+    fn file(&mut self, dir: usize, name: &OsStr, meta: &Metadata, mtime: i64) -> Result<()> {
+        let title = name.to_str().context("文件名无效")?;
+        let folder = &mut self.folders[dir];
+        let old = folder.old.remove(title);
+        let size = meta.len();
+        if !matches!(old,Some((_,bytes,time)) if size==bytes && mtime==time) {
+            folder.pending.push(Pending {
+                title: title.to_owned(),
+                size,
+                mtime,
+                replaced: old.map(|o| o.0),
+            });
+        }
         self.totals.files += 1;
-        self.totals.bytes += meta.len();
+        self.totals.bytes += size;
+        Ok(())
+    }
+
+    fn save(
+        &self,
+        db: &Connection,
+        source: i64,
+        baseline: bool,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let mut remove = db.prepare("DELETE FROM inventory_items WHERE id=?")?;
+        let mut insert = db.prepare(
+            "INSERT INTO inventory_items(directory_id,title,size,modified_ns) VALUES(?,?,?,?)",
+        )?;
+        let mut directory =
+            db.prepare("INSERT INTO inventory_directories(source_id,path) VALUES(?,?)")?;
+        let mut recent = db.prepare("INSERT INTO inventory_recent(item_id,change) VALUES(?,?)")?;
+        let mut updates = Vec::new();
+        if self.totals.errors == 0 {
+            for id in self.unseen.values() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                db.execute("DELETE FROM inventory_directories WHERE id=?", [id])?;
+            }
+        }
+        for folder in &self.folders {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if self.totals.errors == 0 {
+                for (id, _, _) in folder.old.values() {
+                    remove.execute([id])?;
+                }
+            }
+            let dir = match folder.id {
+                Some(id) => id,
+                None => directory.insert(params![source, folder.path])?,
+            };
+            for file in &folder.pending {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if let Some(id) = file.replaced {
+                    remove.execute([id])?;
+                }
+                let id = insert.insert(params![dir, file.title, file.size, file.mtime])?;
+                updates.push((
+                    file.mtime,
+                    id,
+                    if baseline {
+                        "baseline"
+                    } else if file.replaced.is_some() {
+                        "modified"
+                    } else {
+                        "added"
+                    },
+                ));
+            }
+        }
+        updates.sort_unstable();
+        let capacity = if baseline { 512 } else { 4096 };
+        for (_, id, change) in updates.iter().skip(updates.len().saturating_sub(capacity)) {
+            recent.execute(params![id, change])?;
+        }
+        if !updates.is_empty() {
+            db.execute("DELETE FROM inventory_recent WHERE seq IN
+                (SELECT seq FROM inventory_recent ORDER BY change!='baseline' DESC,seq DESC LIMIT -1 OFFSET 4096)",[])?;
+        }
         Ok(())
     }
 
@@ -437,31 +546,78 @@ impl Writer<'_> {
 }
 
 pub fn index(db: &Connection, path: &Path, cancel: &AtomicBool) -> Result<Value> {
+    update(db, path, None, cancel)
+}
+
+fn revision(db: &Connection, path: &Path) -> Result<Option<(i64, i64)>> {
+    Ok(db
+        .query_row(
+            "SELECT id,revision FROM inventory_sources WHERE path=?",
+            [text(path)?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn update(
+    db: &Connection,
+    path: &Path,
+    expected: Option<i64>,
+    cancel: &AtomicBool,
+) -> Result<Value> {
     writable(db)?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(Totals::default().report(true));
     }
     let source = Source::check(db, path)?;
-    let tx = immediate(db)?;
-    let id = source.register(&tx)?;
-    tx.execute("DELETE FROM inventory_directories WHERE source_id=?1", [id])?;
-    let totals = {
-        let mut writer=Writer{
-            source:id,
-            directories:tx.prepare("INSERT INTO inventory_directories(source_id,path) VALUES(?1,?2)")?,
-            items:tx.prepare("INSERT INTO inventory_items(directory_id,title,size,modified_ns) VALUES(?1,?2,?3,?4)")?,
-            totals:Totals::default(),
-        };
-        writer.walk(&source, cancel)?;
-        writer.totals
+    let before = revision(db, &source.path)?;
+    if let Some(id) = expected {
+        ensure!(before.is_some_and(|s| s.0 == id), "来源已移除");
+    }
+    let mut unseen = HashMap::new();
+    if let Some((id, _)) = before {
+        let mut stmt = db.prepare("SELECT path,id FROM inventory_directories WHERE source_id=?")?;
+        let mut dirs = stmt.query([id])?;
+        while let Some(r) = dirs.next()? {
+            unseen.insert(PathBuf::from(r.get::<_, String>(0)?), r.get(1)?);
+        }
+    }
+    // 遍历期间不占写锁。提交前核对来源与版本。
+    let mut writer = Writer {
+        db,
+        unseen,
+        folders: Vec::new(),
+        totals: Totals::default(),
     };
+    writer.walk(&source, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(writer.totals.report(true));
+    }
+    let latest = Source::check(db, path)?;
+    ensure!(
+        source.path == latest.path && source.kind() == latest.kind(),
+        "来源已变化"
+    );
+    let tx = immediate(db)?;
+    ensure!(
+        revision(&tx, &source.path)? == before,
+        "来源已变化，请重新刷新"
+    );
+    let id = source.register(&tx)?;
+    writer.save(&tx, id, before.is_none(), cancel)?;
+    let mut totals = writer.totals;
     if cancel.load(Ordering::Relaxed) {
         tx.rollback()?;
         return Ok(totals.report(true));
     }
+    if totals.errors > 0 {
+        (totals.files,totals.bytes)=tx.query_row(
+            "SELECT count(*),coalesce(sum(i.size),0) FROM inventory_directories d JOIN inventory_items i
+             ON i.directory_id=d.id WHERE d.source_id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    }
     tx.execute(
         "UPDATE inventory_sources SET files=?1,bytes=?2,excluded=?3,errors=?4,
-        updated_at=CURRENT_TIMESTAMP WHERE id=?5",
+         revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=?5",
         params![
             totals.files,
             totals.bytes,
@@ -570,6 +726,45 @@ pub fn list(db: &Connection, query: &str, offset: usize, limit: usize) -> Result
     Ok(json!({"total":total,"offset":offset,"updated_at":updated_at,"rows":rows}))
 }
 
+pub fn recent(db: &Connection, query: &str, offset: usize, limit: usize) -> Result<Value> {
+    writable(db)?;
+    let tx = db.unchecked_transaction()?;
+    let (where_clause, mut args) = filter(query);
+    let from = format!(
+        "FROM inventory_recent c JOIN inventory_items i ON i.id=c.item_id
+        JOIN inventory_directories d ON d.id=i.directory_id {where_clause}"
+    );
+    let total: usize = tx.query_row(
+        &format!("SELECT count(*) {from}"),
+        params_from_iter(args.iter()),
+        |r| r.get(0),
+    )?;
+    let updated_at: String = tx.query_row(
+        "SELECT coalesce(datetime(max(updated_at),'localtime'),'') FROM inventory_sources",
+        [],
+        |r| r.get(0),
+    )?;
+    args.push((limit.min(1000) as i64).into());
+    args.push(i64::try_from(offset)?.into());
+    let rows = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT i.id,i.title,d.path,i.size,i.modified_ns,c.change {from}
+            ORDER BY c.change='baseline', CASE WHEN c.change!='baseline' THEN c.seq END DESC,
+            i.modified_ns DESC,c.seq DESC LIMIT ? OFFSET ?"
+        ))?;
+        let result=stmt.query_map(params_from_iter(args.iter()),|row| {
+            let title:String=row.get(1)?;
+            let path=PathBuf::from(row.get::<_,String>(2)?).join(&title);
+            let date=DateTime::<Utc>::from_timestamp_nanos(row.get(4)?).with_timezone(&Local);
+            Ok(json!({"id":row.get::<_,i64>(0)?,"title":title,"path":path,"size":row.get::<_,u64>(3)?,
+                "modified":date.format("%Y-%m-%d %H:%M:%S").to_string(),"change":row.get::<_,String>(5)?}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        result
+    };
+    tx.commit()?;
+    Ok(json!({"total":total,"offset":offset,"updated_at":updated_at,"rows":rows}))
+}
+
 pub(super) fn project_folder(db: &Connection, path: &Path) -> Result<PathBuf> {
     let source = Source::check(db, path)?;
     ensure!(!source.single, "项目路径必须是目录");
@@ -589,7 +784,7 @@ pub fn link(db: &Connection, record: &str, item: i64) -> Result<()> {
 }
 
 pub fn linked_item(db: &Connection, reference: i64) -> Result<i64> {
-    // 目录每次刷新都会换行号，定位前重核原件快照。
+    // 交接时仍须匹配收藏时的文件版本。
     db.query_row(
         "SELECT i.id FROM inventory_refs a
          JOIN inventory_directories d ON d.source_id=a.source_id AND d.path=a.directory
@@ -602,6 +797,64 @@ pub fn linked_item(db: &Connection, reference: i64) -> Result<i64> {
     .context("原件已变化或离线")
 }
 
+pub fn current_item(db: &Connection, reference: i64) -> Result<i64> {
+    db.query_row(
+        "SELECT i.id FROM inventory_refs a
+        JOIN inventory_directories d ON d.source_id=a.source_id AND d.path=a.directory
+        JOIN inventory_items i ON i.directory_id=d.id AND i.title=a.title WHERE a.id=?",
+        [reference],
+        |r| r.get(0),
+    )
+    .optional()?
+    .context("原件离线或已移走")
+}
+
+fn suggested_files(
+    db: &Connection,
+    record: &str,
+    query: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    let mut args = vec![record.to_owned()];
+    let mut predicate = String::from("a.suggestion=?1");
+    for word in query.split_whitespace() {
+        args.push(word.to_ascii_lowercase().replace('\\', "/"));
+        predicate.push_str(&format!(
+            " AND instr(lower(replace(d.path,'\\','/')||'/'||i.title||' '||a.subject),?{})>0",
+            args.len()
+        ));
+    }
+    let from = format!(
+        "FROM suggestion_items a JOIN inventory_items i ON a.item_id=i.id
+        JOIN inventory_directories d ON d.id=i.directory_id WHERE {predicate}"
+    );
+    let tx = db.unchecked_transaction()?;
+    let total: usize = tx.query_row(
+        &format!("SELECT count(*) {from}"),
+        params_from_iter(&args),
+        |r| r.get(0),
+    )?;
+    let rows = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT i.id,i.title,d.path,i.size,i.modified_ns,a.subject,a.locator {from}
+            ORDER BY i.title COLLATE NOCASE,i.id LIMIT {} OFFSET {offset}",
+            limit.min(1000)
+        ))?;
+        let data=stmt.query_map(params_from_iter(&args),|r|{
+            let title:String=r.get(1)?;
+            let path=PathBuf::from(r.get::<_,String>(2)?).join(&title);
+            let date=DateTime::<Utc>::from_timestamp_nanos(r.get(4)?).with_timezone(&Local);
+            Ok(json!({"id":r.get::<_,i64>(0)?,"title":title,"path":path,"size":r.get::<_,u64>(3)?,
+                "modified":date.format("%Y-%m-%d %H:%M:%S").to_string(),
+                "subject":r.get::<_,String>(5)?,"locator":r.get::<_,String>(6)?}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        data
+    };
+    tx.commit()?;
+    Ok(json!({"total":total,"offset":offset,"rows":rows}))
+}
+
 pub fn collection(
     db: &Connection,
     record: &str,
@@ -610,6 +863,9 @@ pub fn collection(
     limit: usize,
 ) -> Result<Value> {
     writable(db)?;
+    if record.starts_with("draft:") {
+        return suggested_files(db, record, query, offset, limit);
+    }
     let tx = db.unchecked_transaction()?;
     let mut predicate = String::from("(?1='' OR record_id=?1)");
     let mut args = vec![record.to_owned()];
@@ -652,6 +908,13 @@ pub fn collection(
 }
 
 pub fn locate(db: &Connection, id: i64) -> Result<PathBuf> {
+    Ok(located_file(db, id)?
+        .parent()
+        .context("原件位置无效")?
+        .to_owned())
+}
+
+pub(super) fn located_file(db: &Connection, id: i64) -> Result<PathBuf> {
     writable(db)?;
     let (base, kind, parent, title, size, time): (String, String, String, String, u64, i64) = db
         .query_row(
@@ -716,7 +979,7 @@ pub fn locate(db: &Connection, id: i64) -> Result<PathBuf> {
         meta.is_file() && source.accepts(&meta) && meta.len() == size && modified(&meta)? == time,
         "原件元数据已变更，请刷新目录索引"
     );
-    Ok(trusted)
+    Ok(path)
 }
 
 pub fn can_excerpt(name: &str, size: u64) -> bool {

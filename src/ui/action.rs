@@ -16,6 +16,7 @@ pub(super) enum Command {
     Share(&'static str, String),
     Ticket(Value),
     Proposal(String),
+    ReviewDraft(bool),
     Revoke(String),
     Desk(super::desk::Page),
     Ocr,
@@ -35,6 +36,7 @@ pub(super) enum Command {
     Fun,
     Keys,
     Settings,
+    AutoRefresh,
     Language,
     Color,
     Themes,
@@ -99,6 +101,7 @@ pub(super) enum Input {
 pub(super) enum Confirm {
     Share(Value),
     Proposal(Value),
+    Draft(Value, bool),
     Revoke(String),
     Ocr(Box<crate::files::extract::Preview>),
     ClearText(Value),
@@ -118,6 +121,7 @@ pub(super) struct Sheet {
     pub scroll: u16,
     pub confirm: Option<Confirm>,
     pub yes: bool,
+    pub locate: bool,
     pub links: Vec<(String, Command)>,
     pub back: Option<Command>,
 }
@@ -173,6 +177,7 @@ impl App<'_> {
             scroll: 0,
             confirm,
             yes: false,
+            locate: false,
             links: vec![],
             back,
         });
@@ -249,6 +254,18 @@ impl App<'_> {
                     Command::Root,
                 ),
                 (l.t("移除索引", "Remove index").into(), Command::Remove),
+                (
+                    format!(
+                        "{}    {}",
+                        l.t("自动更新", "Auto-refresh"),
+                        if files::inventory::watch::enabled(self.db).unwrap_or(false) {
+                            l.t("开启", "On")
+                        } else {
+                            l.t("关闭", "Off")
+                        }
+                    ),
+                    Command::AutoRefresh,
+                ),
                 (
                     l.t("Prometheus 快照", "Prometheus snapshot").into(),
                     Command::Snapshot,
@@ -432,6 +449,42 @@ impl App<'_> {
         let l = self.look;
         match cmd {
             Palette => self.palette(),
+            Handoff if !self.demo() && self.record["suggestion"] == 1 && self.desk.is_none() => {
+                self.menu(
+                    l.t("审核分组", "Review group"),
+                    vec![
+                        (l.t("采纳", "Accept").into(), ReviewDraft(true)),
+                        (l.t("放弃", "Dismiss").into(), ReviewDraft(false)),
+                    ],
+                    false,
+                    None,
+                )
+            }
+            ReviewDraft(accept) if !self.demo() => {
+                let plan = crate::catalog::drafts::review(self.db, self.id())?;
+                let mut lines = vec![
+                    format!(
+                        "{}    {}",
+                        super::view::label(l, field(&plan, "kind")),
+                        field(&plan, "title")
+                    ),
+                    String::new(),
+                ];
+                for item in array(&plan, "items") {
+                    lines.push(field(item, "title").to_owned());
+                    lines.push(field(item, "path").to_owned());
+                }
+                self.sheet(
+                    if accept {
+                        l.t("采纳分组", "Accept group")
+                    } else {
+                        l.t("放弃分组", "Dismiss group")
+                    },
+                    lines,
+                    Some(Confirm::Draft(plan, accept)),
+                    Some(Handoff),
+                );
+            }
             Handoff if !self.demo() => self.handoff_menu()?,
             Share(kind, id) if !self.demo() => self.share_preview(kind, &id)?,
             Ticket(item) if !self.demo() => self.ticket_menu(item),
@@ -467,6 +520,14 @@ impl App<'_> {
                 );
             }
             Settings => self.navigate(super::work::Section::Settings)?,
+            AutoRefresh if !self.demo() => {
+                let on = !files::inventory::watch::enabled(self.db)?;
+                files::inventory::watch::configure(self.db, on)?;
+                self.watch = None;
+                if on {
+                    self.sync_files()?;
+                }
+            }
             Section(s) => self.navigate(s)?,
             Color => self.look.color = !l.color,
             Themes => {
@@ -554,8 +615,8 @@ impl App<'_> {
                     .into(),
                     l.t("F3  切换主题", "F3  Cycle themes").into(),
                     l.t(
-                        "F5  本机文件    /  搜索    o  定位",
-                        "F5  Files    /  Search    o  Locate",
+                        "F5  文件    F6  最近更新    o  定位",
+                        "F5  Files    F6  Recent    o  Locate",
                     )
                     .into(),
                     l.t(
@@ -662,8 +723,12 @@ impl App<'_> {
                 }
                 self.sheet(l.t("完整路径", "Full paths"), lines, None, None);
             }
-            Open(false) if self.record["originals"].as_u64().unwrap_or(0) > 0 => {
-                self.originals()?
+            Open(false)
+                if self.record["originals"].as_u64().unwrap_or(0) > 0
+                    && (self.record["kind"] != "project"
+                        || array(&self.record, "paths").is_empty()) =>
+            {
+                self.reveal_original()?
             }
             Open(original) => {
                 ensure!(
@@ -715,6 +780,13 @@ impl App<'_> {
                     job.stop.store(true, Ordering::Relaxed);
                 } else if let Some(worker) = &self.worker {
                     worker.cancel();
+                } else if self
+                    .watch
+                    .as_ref()
+                    .is_some_and(|w| w.scanning.load(Ordering::Acquire))
+                {
+                    self.watch = None;
+                    self.message = l.t("已暂停更新", "Updates paused").into();
                 } else {
                     self.message = l.t("没有正在执行的任务。", "No active job.").into();
                 }
@@ -814,6 +886,10 @@ impl App<'_> {
                 }
             }
             Overlay::Sheet(s) => match code {
+                Some(Key::Char('o')) if s.locate && self.desk.is_some() => {
+                    self.desk_key(Key::Char('o'))?;
+                    return Ok(());
+                }
                 Some(Key::Char('l')) if !s.links.is_empty() => {
                     self.menu(
                         self.look.t("选择引用档案", "Cited records"),

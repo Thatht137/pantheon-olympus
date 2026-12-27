@@ -341,6 +341,22 @@ enum InventoryAction {
     Refresh,
     #[command(about = "查看来源")]
     Sources,
+    #[command(about = "列出最近更新")]
+    Recent {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    #[command(about = "设置打开界面时自动更新已选来源")]
+    Watch {
+        #[arg(value_parser=["on","off"])]
+        mode: String,
+    },
+    #[command(about = "指定项目父目录，只读发现其一级子目录并登记文件索引来源")]
+    Projects { path: PathBuf },
     #[command(about = "查看收录数量")]
     Stats,
     #[command(about = "查找文件")]
@@ -366,6 +382,16 @@ fn inventory_action(db: &Connection, action: InventoryAction) -> Result<Value> {
             )
         }
         Sources => return inventory::sources(db),
+        Recent {
+            query,
+            offset,
+            limit,
+        } => return inventory::recent(db, &query, offset, limit),
+        Watch { mode } => {
+            inventory::watch::configure(db, mode == "on")?;
+            return Ok(json!({"watch":inventory::watch::enabled(db)?}));
+        }
+        Projects { path } => return Ok(json!({"projects":inventory::watch::projects(db,&path)?})),
         Find {
             query,
             offset,
@@ -385,12 +411,15 @@ fn inventory_action(db: &Connection, action: InventoryAction) -> Result<Value> {
             return Ok(json!({"removed":true}));
         }
         Add { paths } => paths,
-        Refresh => inventory::sources(db)?
-            .as_array()
-            .context("无法获取来源")?
-            .iter()
-            .filter_map(|row| row["path"].as_str().map(PathBuf::from))
-            .collect(),
+        Refresh => {
+            inventory::watch::discover(db)?;
+            inventory::sources(db)?
+                .as_array()
+                .context("无法获取来源")?
+                .iter()
+                .filter_map(|row| row["path"].as_str().map(PathBuf::from))
+                .collect()
+        }
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();

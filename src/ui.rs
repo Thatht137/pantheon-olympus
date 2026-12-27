@@ -398,13 +398,14 @@ pub fn run(workspace: Option<String>, mut look: Look, native: bool) -> Result<()
         screen.draw(|f| app.draw(f))?;
         let editing = matches!(app.overlay, Overlay::Input { .. })
             || matches!(&app.overlay, Overlay::Menu(m) if m.filter.is_some());
-        let Some(ev) = screen.next(
-            app.busy() || app.desk.as_ref().is_some_and(desk::Desk::polling),
-            editing,
-        )?
-        else {
-            continue;
+        let busy = app.busy() || app.desk.as_ref().is_some_and(desk::Desk::polling);
+        let ev = loop {
+            let input = screen.next(busy || app.watch.is_some(), editing)?;
+            if input.is_some() || busy || app.watch.as_ref().is_none_or(|w| w.pending()) {
+                break input;
+            }
         };
+        let Some(ev) = ev else { continue };
         if ctrl(&ev, 'c') {
             break;
         }

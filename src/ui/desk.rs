@@ -95,6 +95,8 @@ const FILE_PAGE: usize = 128;
 #[derive(Default)]
 struct FileCursor {
     collection: Option<String>,
+    recent: bool,
+    anchor: Option<String>,
     marked: BTreeMap<i64, i64>,
     can_switch: bool,
     target: usize,
@@ -140,6 +142,7 @@ fn file_page(
     db: &Connection,
     query: &str,
     scope: Option<&str>,
+    recent: bool,
     offset: usize,
     stop: &AtomicBool,
 ) -> Result<Value> {
@@ -147,6 +150,7 @@ fn file_page(
         return Ok(Value::Null);
     }
     let read = |base| match scope {
+        _ if recent => crate::files::inventory::recent(db, query, base, FILE_PAGE),
         Some(id) => crate::files::inventory::collection(db, id, query, base, FILE_PAGE),
         None => crate::files::inventory::list(db, query, base, FILE_PAGE),
     };
@@ -345,6 +349,16 @@ impl Desk {
                 .target
                 .saturating_sub(offset)
                 .min(self.len().saturating_sub(1));
+            if let Some(path) = self.files.anchor.take() {
+                if let Some(i) = self
+                    .visible
+                    .iter()
+                    .position(|i| self.data["rows"][*i]["path"] == path)
+                {
+                    self.pos = i;
+                    self.files.slot = i;
+                }
+            }
             self.files.target = self.position().0;
         }
         if let Some(pid) = selected {
@@ -394,6 +408,7 @@ impl Desk {
         let query = self.query.clone();
         let offset = self.files.offset();
         let scope = self.files.collection.clone();
+        let recent = self.files.recent;
         self.waiting = Some(thread::Builder::new().name("olympus-files".into()).spawn(
             move || {
                 if stop.load(Ordering::Relaxed) {
@@ -403,9 +418,33 @@ impl Desk {
                 if let Ok(mut slot) = interrupt.lock() {
                     *slot = Some(conn.get_interrupt_handle());
                 }
-                file_page(&conn, &query, scope.as_deref(), offset, &stop)
+                file_page(&conn, &query, scope.as_deref(), recent, offset, &stop)
             },
         )?);
+        Ok(())
+    }
+
+    pub fn refresh_files(&mut self, db: &Connection, name: &str) -> Result<()> {
+        if self.files.target > 0 {
+            self.files.anchor = self
+                .current()
+                .and_then(|r| r["path"].as_str().map(str::to_owned));
+        }
+        self.refresh(db, name)
+    }
+
+    fn locate(&self, db: &Connection) -> Result<()> {
+        if self.demo || self.page != Page::Files || self.loading() {
+            return Ok(());
+        }
+        if let Some(row) = self.current() {
+            let id = if let Some(reference) = row["reference"].as_i64() {
+                crate::files::inventory::current_item(db, reference)?
+            } else {
+                row["id"].as_i64().context("缺少文件编号")?
+            };
+            crate::files::locate_inventory(db, id)?;
+        }
         Ok(())
     }
 
@@ -423,6 +462,7 @@ impl Desk {
                     db,
                     &self.query,
                     self.files.collection.as_deref(),
+                    self.files.recent,
                     self.files.offset(),
                     &self.stop,
                 ));
@@ -514,6 +554,40 @@ impl App<'_> {
         Ok(())
     }
 
+    pub fn open_recent(&mut self) -> Result<()> {
+        if self.demo() {
+            return Ok(());
+        }
+        let mut desk = Desk::new(Page::Files, false);
+        desk.files.recent = true;
+        desk.files.can_switch = true;
+        desk.refresh(self.db, self.name)?;
+        self.previous_desk = None;
+        self.desk = Some(desk);
+        Ok(())
+    }
+
+    pub fn reveal_original(&mut self) -> Result<()> {
+        let title = self
+            .rows
+            .get(self.pos)
+            .and_then(|r| r["source_title"].as_str())
+            .unwrap_or_default();
+        if !title.is_empty() || self.record["originals"] == 1 {
+            let page = crate::files::inventory::collection(self.db, self.id(), title, 0, 2)?;
+            if page["total"] == 1 {
+                if let Some(id) = page["rows"][0]["id"].as_i64() {
+                    return crate::files::locate_inventory(self.db, id);
+                }
+                if let Some(reference) = page["rows"][0]["reference"].as_i64() {
+                    let id = crate::files::inventory::current_item(self.db, reference)?;
+                    return crate::files::locate_inventory(self.db, id);
+                }
+            }
+        }
+        self.originals()
+    }
+
     pub fn originals(&mut self) -> Result<()> {
         if self.demo() || self.record["originals"].as_u64().unwrap_or(0) == 0 {
             return Ok(());
@@ -558,7 +632,9 @@ impl App<'_> {
             Key::F(3) => self.look.next_theme(),
             Key::Esc if !desk.query.is_empty() => self.desk_search(String::new())?,
             Key::F(4) | Key::Esc => self.desk = None,
-            Key::F(5) if page == Page::Files => self.desk = None,
+            Key::F(6) if desk.files.recent => self.desk = None,
+            Key::F(6) if !desk.demo => self.open_recent()?,
+            Key::F(5) if page == Page::Files && !desk.files.recent => self.desk = None,
             Key::F(5) => self.open_desk(Page::Files)?,
             Key::Char('q') => return Ok(true),
             Key::Left | Key::BackTab | Key::Char('h') => {
@@ -580,7 +656,16 @@ impl App<'_> {
             }
             Key::Char('a') if page == Page::Files && desk.files.can_switch => {
                 desk.clear_marks();
-                desk.files.collection = desk.files.collection.is_none().then(String::new);
+                if desk.files.recent {
+                    desk.files.recent = false;
+                    desk.files.collection = None;
+                    desk.files.can_switch = self
+                        .db
+                        .prepare("SELECT 1 FROM inventory_refs LIMIT 1")?
+                        .exists([])?;
+                } else {
+                    desk.files.collection = desk.files.collection.is_none().then(String::new);
+                }
                 desk.pos = 0;
                 desk.files.target = 0;
                 desk.files.slot = 0;
@@ -614,6 +699,7 @@ impl App<'_> {
             Key::End => desk.pos = last,
             Key::PageUp => desk.pos = desk.pos.saturating_sub(10),
             Key::PageDown => desk.pos = (desk.pos + 10).min(last),
+            Key::Char('r') if page == Page::Files && !desk.demo => self.sync_files()?,
             Key::Char('r') if !desk.loading() => desk.refresh(self.db, self.name)?,
             Key::Char(c @ ('[' | ']')) if page == Page::Yearbook && !desk.loading() => {
                 desk.change_year(if c == '[' { -1 } else { 1 });
@@ -629,9 +715,7 @@ impl App<'_> {
             Key::Char('x') => self.command(Command::Cancel)?,
             Key::Char('?') => self.command(Command::Keys)?,
             Key::Char('o') if page == Page::Files && !desk.demo && !desk.loading() => {
-                if let Some(id) = desk.inventory_id(self.db)? {
-                    crate::files::locate_inventory(self.db, id)?;
-                }
+                desk.locate(self.db)?;
             }
             Key::Char('o') if desk.record_id().is_some() => {
                 let id = desk.record_id().unwrap();
@@ -643,6 +727,11 @@ impl App<'_> {
                 let lines = desk.detail_lines(self.look);
                 let title = field(desk.current().unwrap(), "title").to_owned();
                 self.sheet(&title, lines, None, None);
+                if page == Page::Files && !self.demo() {
+                    if let super::Overlay::Sheet(s) = &mut self.overlay {
+                        s.locate = true;
+                    }
+                }
             }
             _ => {}
         }
@@ -747,7 +836,9 @@ impl Desk {
     }
     fn title(&self, l: Look) -> String {
         let mut title = match self.files.collection.as_deref() {
+            _ if self.files.recent => l.t("最近更新", "Recent"),
             Some("") => l.t("精选文件", "Selected files"),
+            Some(id) if id.starts_with("draft:") => l.t("待核实", "Pending"),
             Some(_) => l.t("原件", "Originals"),
             None => self.page.title(l),
         }
@@ -1160,6 +1251,17 @@ impl Desk {
                 let [size, modified] = file_metadata(row, l);
                 out.push((size, l.panel()));
                 out.push(subtle(&modified));
+                if !field(row, "subject").is_empty() {
+                    out.push(entry(row, "subject"));
+                    if !field(row, "locator").is_empty() {
+                        out.push(subtle(field(row, "locator")));
+                    }
+                }
+                match field(row, "change") {
+                    "added" => out.push((l.t("新增", "New").into(), l.gold())),
+                    "modified" => out.push((l.t("修改", "Modified").into(), l.gold())),
+                    _ => {}
+                }
                 out.push(head(l.t("完整路径", "Full path")));
                 out.push(entry(row, "path"));
             }
@@ -1374,7 +1476,7 @@ impl Desk {
             if self.files.can_switch {
                 hints.push((
                     "a",
-                    if self.files.collection.is_some() {
+                    if self.files.recent || self.files.collection.is_some() {
                         l.t("全部", "All")
                     } else {
                         l.t("精选", "Selected")
@@ -1382,6 +1484,7 @@ impl Desk {
                 ));
             }
             if !self.demo {
+                hints.push(("F6", l.t("最近", "Recent")));
                 hints.push(("m", l.t("标记", "Mark")));
                 hints.push(("g", l.t("交接", "MCP")));
             }

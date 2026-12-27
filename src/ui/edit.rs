@@ -572,6 +572,16 @@ impl App<'_> {
                 self.message = l.t("已移出", "Removed").into();
                 return Ok(());
             }
+            Confirm::Draft(plan, accept) => {
+                ensure!(plan["id"] == id, "分组已变化");
+                id = crate::catalog::drafts::decide(self.db, &plan, accept)?.unwrap_or_default();
+                self.message = if accept {
+                    l.t("已采纳", "Accepted")
+                } else {
+                    l.t("已放弃", "Dismissed")
+                }
+                .into();
+            }
             Confirm::Proposal(plan) => {
                 crate::harness::apply(self.db, &plan)?;
                 self.message = l.t("已采纳", "Accepted").into();

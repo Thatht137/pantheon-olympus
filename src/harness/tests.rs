@@ -239,3 +239,45 @@ fn excerpts_are_opt_in_and_rechecked_before_review() -> Result<()> {
     assert!(preview(&db, "text", "a").is_err());
     Ok(())
 }
+
+#[test]
+fn separate_groups_use_only_approved_positions_and_require_review() -> Result<()> {
+    let db = fixture()?;
+    db.execute_batch(
+        "INSERT INTO inventory_items VALUES(2,1,'演示证书.pdf',40,1),(3,1,'未决.txt',9,1);",
+    )?;
+    let token = share(&db, "file", "1,2,3")?;
+    collect(&db, "", 1)?;
+    let mut draft = json!({"ticket":token,"action":"organize","value":"分为两组","groups":[
+        {"category":"study","title":"观测","files":[1]},
+        {"category":"exhibit","title":"证书","files":[2]}
+    ]});
+    for invalid in [
+        json!([]),
+        json!([1]),
+        json!([2, 2]),
+        json!([0]),
+        json!([4]),
+        json!(["2"]),
+    ] {
+        draft["groups"][1]["files"] = invalid;
+        assert!(propose(&db, &draft).is_err());
+    }
+    draft["groups"][1]["files"] = json!([2]);
+    propose(&db, &draft)?;
+    let plan = review(&db, &token)?;
+    assert_eq!(plan["files"][0]["group"], "观测");
+    assert!(plan["files"][2]["group"].is_null());
+    assert_eq!(files::inventory::collection(&db, "", "", 0, 5)?["total"], 0);
+    db.execute("UPDATE inventory_items SET size=41 WHERE id=2", [])?;
+    assert!(apply(&db, &plan).is_err());
+    db.execute("UPDATE inventory_items SET size=40 WHERE id=2", [])?;
+    let created = apply(&db, &plan)?;
+    assert_eq!(created["groups"].as_array().unwrap().len(), 2);
+    assert_eq!(files::inventory::collection(&db, "", "", 0, 5)?["total"], 2);
+    assert_eq!(
+        files::inventory::collection(&db, "", "未决", 0, 5)?["total"],
+        0
+    );
+    Ok(())
+}

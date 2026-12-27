@@ -268,9 +268,14 @@ impl App<'_> {
                     hints.push(("i", l.t("提问", "Ask")));
                 }
                 if !self.demo() && area.width >= 92 {
-                    if !array(&self.record, "paths").is_empty() {
+                    if !array(&self.record, "paths").is_empty()
+                        || self.record["originals"].as_u64().is_some_and(|n| n > 0)
+                    {
                         hints.push(("o", l.t("定位", "Locate")));
-                    } else {
+                    }
+                    if self.record["suggestion"] == 1 {
+                        hints.push(("g", l.t("审核", "Review")));
+                    } else if array(&self.record, "paths").is_empty() {
                         hints.push(("g", l.t("交接", "MCP")));
                     }
                 }
@@ -282,7 +287,11 @@ impl App<'_> {
                 }
                 let files = array(&self.record, "files");
                 let roots = array(&self.record, "roots");
-                if files.iter().any(|r| r["state"] == "available")
+                if self.record["suggestion"] == 1 {
+                    hints.push(("g", l.t("审核", "Review")));
+                }
+                if self.record["originals"].as_u64().is_some_and(|n| n > 0)
+                    || files.iter().any(|r| r["state"] == "available")
                     || roots.iter().any(|r| r["state"] != "offline")
                     || !array(&self.record, "paths").is_empty()
                 {
@@ -320,6 +329,7 @@ impl App<'_> {
         }
         if !self.demo() {
             hints.push(("F5", l.t("文件", "Files")));
+            hints.push(("F6", l.t("最近", "Recent")));
         }
         hints.extend([("?", l.t("帮助", "Help")), ("q", l.t("退出", "Quit"))]);
         l.bar(f, area, 0, &hints);
@@ -697,7 +707,7 @@ impl App<'_> {
                 l.soft(),
             );
         }
-        if matches!(field(r, "status"), "paused" | "archived")
+        if matches!(field(r, "status"), "paused" | "archived" | "pending")
             || (!self.shelf() && !matches!(field(r, "kind"), "file" | "award" | "plan"))
         {
             add(
@@ -1006,6 +1016,17 @@ impl App<'_> {
                 &[
                     ("←→", l.t("选择", "Select")),
                     ("Enter", l.t("提交", "Apply")),
+                    ("Esc", l.t("返回", "Back")),
+                    ("↑↓", &count),
+                ],
+            );
+        } else if s.locate {
+            l.bar(
+                f,
+                inner,
+                n,
+                &[
+                    ("o", l.t("定位", "Locate")),
                     ("Esc", l.t("返回", "Back")),
                     ("↑↓", &count),
                 ],

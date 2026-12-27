@@ -90,7 +90,7 @@ fn material(db: &Connection, kind: &str, id: &str) -> Result<Value> {
             let (name,size,blocked,file):(String,i64,bool,Option<String>) = db.query_row(
                 "SELECT i.title,i.size,EXISTS(
                     SELECT 1 FROM inventory_refs a JOIN restricted_records r ON r.id=a.record_id
-                    WHERE a.source_id=d.source_id AND a.directory=d.path AND a.title=i.title),
+                    WHERE a.source_id=d.source_id AND a.directory=d.path AND a.title=i.title) OR EXISTS(SELECT 1 FROM suggestion_items b WHERE b.item_id=i.id),
                     (SELECT file_id FROM locations l WHERE l.path=rtrim(d.path,'/\\')||?2||i.title
                      AND l.state!='changed')
                   FROM inventory_items i JOIN inventory_directories d ON d.id=i.directory_id WHERE i.id=?1",
@@ -288,6 +288,43 @@ fn authorized(db: &Connection, token: &str, delivered: bool) -> Result<Value> {
     )
 }
 
+fn category(data: &Value) -> Result<&str> {
+    let kind = value(data, "category")?;
+    ensure!(
+        matches!(
+            kind,
+            "study" | "experiment" | "book" | "reading" | "exhibit" | "map" | "note" | "idea"
+        ),
+        "分类无效"
+    );
+    Ok(kind)
+}
+
+fn assignments(args: &Value, n: usize) -> Result<&[Value]> {
+    let groups = args["groups"].as_array().context("缺少分组")?;
+    ensure!(!groups.is_empty() && groups.len() <= n, "分组数量无效");
+    let mut seen = std::collections::HashSet::new();
+    for group in groups {
+        ensure!(
+            group.as_object().is_some_and(|x| x.len() == 3),
+            "分组字段无效"
+        );
+        let title = value(group, "title")?;
+        ensure!(clean(title) && title.chars().count() <= 160, "分组名无效");
+        category(group)?;
+        let indices = group["files"].as_array().context("缺少文件序号")?;
+        ensure!(!indices.is_empty() && indices.len() <= n, "文件数量无效");
+        for index in indices {
+            let i = index.as_u64().context("序号无效")?;
+            ensure!(
+                (1..=n as u64).contains(&i) && seen.insert(i),
+                "文件序号重复或越界"
+            );
+        }
+    }
+    Ok(groups)
+}
+
 fn check(db: &Connection, args: &Value, pending: bool) -> Result<Value> {
     let source = authorized(db, value(args, "ticket")?, pending)?;
     let action = value(args, "action")?;
@@ -301,14 +338,9 @@ fn check(db: &Connection, args: &Value, pending: bool) -> Result<Value> {
     match action {
         "tag" | "alias" | "note" if !file => {}
         "classify" if file => {
-            ensure!(
-                matches!(
-                    value(args, "category")?,
-                    "study" | "book" | "reading" | "exhibit" | "map" | "note" | "idea"
-                ),
-                "分类无效"
-            );
+            category(args)?;
         }
+        "organize" if file && value(&plan["source"], "target")?.contains(',') => {}
         "attach" | "link" if (action == "attach") == file => {
             let dest = authorized(db, value(args, "to")?, true)?;
             ensure!(
@@ -323,6 +355,16 @@ fn check(db: &Connection, args: &Value, pending: bool) -> Result<Value> {
     if file && value(&plan["source"], "target")?.contains(',') {
         let group = material(db, "file", value(&plan["source"], "target")?)?;
         plan["files"] = group["files"].clone();
+        if action == "organize" {
+            let count = plan["files"].as_array().context("文件组无效")?.len();
+            for bucket in assignments(args, count)? {
+                for n in bucket["files"].as_array().unwrap() {
+                    let row = &mut plan["files"][n.as_u64().unwrap() as usize - 1];
+                    row["group"] = bucket["title"].clone();
+                    row["category"] = bucket["category"].clone();
+                }
+            }
+        }
     }
     let valid = args
         .as_object()
@@ -331,6 +373,7 @@ fn check(db: &Connection, args: &Value, pending: bool) -> Result<Value> {
         .all(|k| match k.as_str() {
             "action" | "ticket" | "value" => true,
             "category" => action == "classify",
+            "groups" => action == "organize",
             "to" => matches!(action, "attach" | "link"),
             _ => false,
         });
@@ -396,6 +439,23 @@ pub fn apply(db: &Connection, plan: &Value) -> Result<Value> {
             let dest = destination()?;
             link_files(dest)?;
             json!({"id":dest})
+        }
+        "organize" => {
+            let ids = id.split(',').collect::<Vec<_>>();
+            let mut records = vec![];
+            for group in assignments(args, ids.len())? {
+                let record = catalog::edit(
+                    &tx,
+                    "create",
+                    &json!({"kind":group["category"],"title":group["title"]}),
+                )?;
+                for index in group["files"].as_array().unwrap() {
+                    let item = ids[index.as_u64().unwrap() as usize - 1].parse()?;
+                    files::inventory::link(&tx, value(&record, "id")?, item)?;
+                }
+                records.push(record);
+            }
+            json!({"groups":records})
         }
         "classify" => {
             let record = catalog::edit(
