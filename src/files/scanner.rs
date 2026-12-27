@@ -50,14 +50,19 @@ impl Walker<'_> {
                 self.stats.errors += 1;
                 continue;
             };
-            if platform::is_link(&meta) {
+            if inventory::unavailable(&meta) {
                 self.stats.excluded += 1;
             } else if meta.is_dir() {
-                if self.boundaries.iter().any(|p| in_scope(&path, p)) {
+                if self.boundaries.iter().any(|p| in_scope(&path, p))
+                    || entry.file_name().to_string_lossy().starts_with('.')
+                    || path.join(".olympusignore").try_exists().unwrap_or(true)
+                {
                     self.stats.excluded += 1;
                 } else {
                     self.walk(&path, visit)?;
                 }
+            } else if meta.is_file() && inventory::file_excluded(&entry.file_name()) {
+                self.stats.excluded += 1;
             } else if meta.is_file() {
                 self.stats.files += 1;
                 self.stats.bytes = self.stats.bytes.saturating_add(meta.len());
@@ -68,7 +73,7 @@ impl Walker<'_> {
     }
 }
 
-fn boundaries(db: &Connection, dir: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn boundaries(db: &Connection, dir: &Path) -> Result<Vec<PathBuf>> {
     let mut stmt=db.prepare("SELECT path FROM roots UNION SELECT b.path FROM root_boundaries b JOIN roots r ON b.parent=r.id WHERE r.path=?")?;
     let rows = stmt.query_map([text(dir)?], |r| r.get::<_, String>(0))?;
     let mut excluded = Vec::new();
@@ -296,6 +301,7 @@ fn index_one(
     path: &Path,
     root_id: &str,
     token: &str,
+    manual: bool,
     cancel: &AtomicBool,
 ) -> Result<Update> {
     let name = text(path)?;
@@ -307,7 +313,8 @@ fn index_one(
         .prepare_cached(
             "UPDATE locations SET state='available',last_seen=CURRENT_TIMESTAMP,scan_token=?1
          WHERE path=?2 AND root_id=?3 AND state!='changed' AND mtime_ns=?4 AND fingerprint=?5
-         AND EXISTS(SELECT 1 FROM files WHERE id=locations.file_id AND size=?6)",
+         AND EXISTS(SELECT 1 FROM files WHERE id=locations.file_id AND size=?6
+              AND NOT (?7 AND media_type='text/plain' AND extraction_state='unindexed' AND size<=?8))",
         )?
         .execute(params![
             token,
@@ -315,7 +322,7 @@ fn index_one(
             root_id,
             mtime,
             fingerprint,
-            meta.len()
+            meta.len(),manual, CONTENT_LIMIT
         ])?;
     if unchanged != 0 {
         return Ok(Update::Unchanged);
@@ -458,7 +465,7 @@ pub(crate) fn scan_observed(
                 );
                 batch = Some(tx);
             }
-            match index_one(db, path, &id, &token, cancel) {
+            match index_one(db, path, &id, &token, only.is_none(), cancel) {
                 Ok(Update::Indexed) => indexed += 1,
                 Ok(Update::Unchanged) => unchanged += 1,
                 Ok(Update::Excluded) => excluded_count += 1,

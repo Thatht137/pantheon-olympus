@@ -32,8 +32,6 @@ pub(super) fn sensitive(s: &str) -> bool {
         "authorization",
         "bearer ",
         "private key",
-        "ghp_",
-        "github_pat_",
         " sk-",
         "access_key",
         "cookie:",
@@ -43,7 +41,8 @@ pub(super) fn sensitive(s: &str) -> bool {
         "令牌",
         "密钥",
     ]
-    .iter()
+    .into_iter()
+    .chain("ghp_ github_pat_ sk-proj-".split_ascii_whitespace())
     .any(|x| lower.contains(x))
         || lower.starts_with("sk-")
         || (lower.contains("://") && lower.contains('@'))
@@ -166,6 +165,9 @@ mod tests {
             "Authorization: Bearer example",
             "\x1b[1mdo not render",
             "key=example",
+            "id=ghp_example",
+            "id=github_pat_example",
+            "value:sk-proj-example",
         ] {
             assert_eq!(sanitize(s.as_bytes(), &[]), "[已遮盖]");
         }

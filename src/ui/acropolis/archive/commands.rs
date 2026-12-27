@@ -31,6 +31,7 @@ impl Deck<'_> {
                         ops.extend([
                             ("查看正文", Text),
                             ("提取文字", Extract),
+                            ("清除正文缓存", ClearText),
                             ("核对新位置", LocatePath),
                         ]);
                     }
@@ -268,6 +269,7 @@ impl Deck<'_> {
             }
             Extract => self.bridge(Command::Ocr)?,
             Text => self.bridge(Command::Text(false))?,
+            ClearText => self.bridge(Command::Text(true))?,
             Present => {
                 ws::remember(db, &id, "museum", "", "OPEN")?;
                 self.view.shelf.expanded = true;

@@ -1,5 +1,7 @@
 # Olympus 档案操作
 
+命令行省略工作区时默认使用 `personal`。工作台可用 `--choose` 切换，或用 `--classic` 打开原档案布局。旧库先运行 `olympus --workspace NAME upgrade` 预览版本、备份位置和空间。确认后才运行 `olympus --workspace NAME upgrade --apply`。保留旧快照和升级后的新备份。
+
 ## 从空库登记到检索
 
 以下示例适用于 PowerShell 7 和常见 Linux shell。在 Windows 上将 `olympus` 换成解压目录中的 `.\Olympus.exe`。首次练习使用独立空库 `lab-demo`，它与程序保留的 `demo` 库相互独立。示例中的竞赛、项目和材料均为虚构。

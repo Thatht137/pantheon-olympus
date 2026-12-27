@@ -14,9 +14,12 @@ use std::{
 };
 
 pub fn enabled(db: &Connection) -> Result<bool> {
-    Ok(db
-        .prepare("SELECT 1 FROM settings WHERE key='watch_inventory' AND value='on'")?
-        .exists([])?)
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT value='on' FROM settings WHERE key='watch_inventory'),
+        EXISTS(SELECT 1 FROM project_inventory))",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 pub fn configure(db: &Connection, on: bool) -> Result<()> {
@@ -243,17 +246,18 @@ impl Watch {
                         }
                         let now = Instant::now();
                         force = force || request.swap(false, Ordering::Relaxed) || now >= full;
-                        if force || now >= next_projects {
+                        let all=!repeat||crate::workspace::preference(&db,"watch_inventory")?.as_deref()==Some("on");
+                        if all&&(force || now >= next_projects) {
                             if discover(&db).unwrap_or(0) > 0 {
                                 changed.store(true, Ordering::Release)
                             }
                             next_projects = now + Duration::from_secs(10);
                         }
                         let mut stmt = db.prepare_cached(
-                            "SELECT id,path,kind='file' FROM inventory_sources ORDER BY files,id",
+                            "SELECT id,path,kind='file' FROM inventory_sources WHERE ? OR id IN (SELECT source_id FROM project_inventory) ORDER BY files,id",
                         )?;
                         let sources = stmt
-                            .query_map([], |r| {
+                            .query_map([all], |r| {
                                 Ok((
                                     r.get::<_, i64>(0)?,
                                     PathBuf::from(r.get::<_, String>(1)?),

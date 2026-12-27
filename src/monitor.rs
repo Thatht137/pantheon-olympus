@@ -16,7 +16,7 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
-pub use git::{approved_repositories, repositories, repositories_until};
+pub use git::{approved_repositories, cached_repositories, remember_repositories, repositories};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = MIB * 1024;

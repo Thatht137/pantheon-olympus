@@ -27,7 +27,7 @@ fn present(path: &Path) -> Result<bool> {
     }
 }
 
-fn unavailable(meta: &Metadata) -> bool {
+pub(super) fn unavailable(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -131,7 +131,7 @@ fn directory_excluded(path: &Path, root: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn file_excluded(name: &OsStr) -> bool {
+pub(super) fn file_excluded(name: &OsStr) -> bool {
     if excluded(name) {
         return true;
     }
@@ -288,8 +288,9 @@ impl Source {
     }
 
     fn register(&self, db: &Connection) -> Result<i64> {
-        let mut stmt = db.prepare("SELECT id,path,kind FROM inventory_sources")?;
-        let mut rows = stmt.query([])?;
+        let mut stmt =
+            db.prepare("SELECT id,path,kind FROM inventory_sources ORDER BY path=? DESC")?;
+        let mut rows = stmt.query([text(&self.path)?])?;
         while let Some(row) = rows.next()? {
             let path = PathBuf::from(row.get::<_, String>(1)?);
             let inside = in_scope(&self.path, &path);
@@ -307,6 +308,53 @@ impl Source {
             .prepare("INSERT INTO inventory_sources(path,kind) VALUES(?1,?2)")?
             .insert(params![text(&self.path)?, self.kind()])?)
     }
+}
+
+pub fn track_project(db: &Connection, root_id: &str) -> Result<bool> {
+    let path: String =
+        db.query_row("SELECT path FROM roots WHERE id=?", [root_id], |r| r.get(0))?;
+    let folder = Source::check(db, Path::new(&path))?;
+    ensure!(!folder.single, "项目目录已变更");
+    let mut parents = vec![];
+    let mut stmt=db.prepare("SELECT s.id,s.path,m.root_id FROM inventory_sources s LEFT JOIN project_inventory m ON s.id=m.source_id")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let old = PathBuf::from(row.get::<_, String>(1)?);
+        let inside = in_scope(&folder.path, &old);
+        let outside = in_scope(&old, &folder.path);
+        if !(inside || outside) {
+            continue;
+        }
+        if (inside && outside) || row.get::<_, Option<String>>(2)?.is_none() {
+            return Ok(false);
+        }
+        if inside {
+            parents.push(row.get::<_, i64>(0)?)
+        }
+    }
+    let id = db
+        .prepare("INSERT INTO inventory_sources(path,kind) VALUES(?,'directory')")?
+        .insert([&path])?;
+    db.execute(
+        "INSERT INTO project_inventory VALUES(?,?)",
+        params![root_id, id],
+    )?;
+    if !parents.is_empty() {
+        // 保留已登记的文件身份，将子目录交给独立的项目。
+        let prefix = format!("{path}{}", std::path::MAIN_SEPARATOR);
+        for parent in &parents {
+            db.execute("UPDATE inventory_directories SET source_id=?1 WHERE source_id=?2 AND (path=?3 OR substr(path,1,length(?4))=?4)",
+                params![id,parent,path,prefix])?;
+            db.execute("UPDATE inventory_refs SET source_id=?1 WHERE source_id=?2 AND (directory=?3 OR substr(directory,1,length(?4))=?4)",
+                params![id,parent,path,prefix])?;
+        }
+        for key in parents.into_iter().chain([id]) {
+            db.execute("UPDATE inventory_sources SET (files,bytes)=(SELECT count(*),coalesce(sum(i.size),0)
+                FROM inventory_directories d JOIN inventory_items i ON i.directory_id=d.id WHERE d.source_id=?1),
+                revision=revision+1 WHERE id=?1",[key])?;
+        }
+    }
+    Ok(true)
 }
 
 struct Folder {
@@ -473,18 +521,23 @@ impl Writer<'_> {
             }
         }
         updates.sort_unstable();
-        let capacity = if baseline { 512 } else { 4096 };
+        let capacity = if baseline { 512 } else { updates.len() };
         for (_, id, change) in updates.iter().skip(updates.len().saturating_sub(capacity)) {
             recent.execute(params![id, change])?;
         }
         if !updates.is_empty() {
             db.execute("DELETE FROM inventory_recent WHERE seq IN
-                (SELECT seq FROM inventory_recent ORDER BY change!='baseline' DESC,seq DESC LIMIT -1 OFFSET 4096)",[])?;
+                (SELECT seq FROM inventory_recent WHERE change='baseline' ORDER BY seq DESC LIMIT -1 OFFSET 2048)",[])?;
         }
         Ok(())
     }
 
-    fn walk(&mut self, source: &Source, cancel: &AtomicBool) -> Result<()> {
+    fn walk(
+        &mut self,
+        source: &Source,
+        cancel: &AtomicBool,
+        before: Option<(i64, i64)>,
+    ) -> Result<()> {
         if source.single {
             let path = &source.path;
             let meta = fs::symlink_metadata(path)?;
@@ -499,10 +552,31 @@ impl Writer<'_> {
         }
         // 栈中仅保留当前路径上的目录，避免收集整棵文件树。
         let mut stack = vec![Folder::open(source.path.clone())?];
+        let project = if let Some((id, _)) = before {
+            self.db
+                .prepare("SELECT 1 FROM project_inventory WHERE source_id=?")?
+                .exists([id])?
+        } else {
+            false
+        };
+        let boundaries = if project {
+            super::scanner::boundaries(self.db, &source.path)?
+        } else {
+            vec![]
+        };
+        let mut check = 0;
         while let Some(folder) = stack.last_mut() {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
+            if check == 256 && before.is_some() {
+                ensure!(
+                    revision(self.db, &source.path)? == before,
+                    "目录权限或版本已变化"
+                );
+                check = 0;
+            }
+            check += 1;
             let Some(next) = folder.entries.next() else {
                 stack.pop();
                 continue;
@@ -518,6 +592,13 @@ impl Writer<'_> {
             if !source.accepts(&meta) {
                 self.totals.excluded += 1;
             } else if meta.is_dir() {
+                if project
+                    && (excluded(&entry.file_name())
+                        || boundaries.iter().any(|p| in_scope(&entry.path(), p)))
+                {
+                    self.totals.excluded += 1;
+                    continue;
+                }
                 match Folder::child(entry.path(), source) {
                     Ok(Some(dir)) => stack.push(dir),
                     Ok(None) => self.totals.excluded += 1,
@@ -589,7 +670,7 @@ fn update(
         folders: Vec::new(),
         totals: Totals::default(),
     };
-    writer.walk(&source, cancel)?;
+    writer.walk(&source, cancel, before)?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(writer.totals.report(true));
     }
@@ -604,7 +685,12 @@ fn update(
         "来源已变化，请重新刷新"
     );
     let id = source.register(&tx)?;
-    writer.save(&tx, id, before.is_none(), cancel)?;
+    let first = before.is_none()
+        || before.is_some_and(|(_, rev)| rev == 0)
+            && tx
+                .prepare("SELECT 1 FROM project_inventory WHERE source_id=?")?
+                .exists([id])?;
+    writer.save(&tx, id, first, cancel)?;
     let mut totals = writer.totals;
     if cancel.load(Ordering::Relaxed) {
         tx.rollback()?;
@@ -726,14 +812,89 @@ pub fn list(db: &Connection, query: &str, offset: usize, limit: usize) -> Result
     Ok(json!({"total":total,"offset":offset,"updated_at":updated_at,"rows":rows}))
 }
 
+#[derive(Clone, Default)]
+pub struct Since {
+    session: String,
+    pub end: Option<i64>,
+    pub anchor: Option<i64>,
+}
+
+impl Since {
+    pub fn begin() -> Self {
+        Self {
+            session: uuid::Uuid::new_v4().to_string(),
+            ..Self::default()
+        }
+    }
+    pub fn advance(&mut self, db: &Connection) -> Result<()> {
+        self.end = Some(db.query_row(
+            "SELECT coalesce(max(seq),0) FROM inventory_recent",
+            [],
+            |r| r.get(0),
+        )?);
+        Ok(())
+    }
+    pub fn arrivals(&self, db: &Connection) -> Result<usize> {
+        Ok(db.query_row(
+            "SELECT count(*) FROM inventory_recent WHERE seq>? AND change!='baseline'",
+            [self.end],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn mark(&self, db: &Connection, seq: i64) -> Result<()> {
+        if crate::workspace::preference(db, "history")?.as_deref() == Some("off") {
+            return Ok(());
+        }
+        db.execute(
+            "INSERT OR IGNORE INTO activity_reads(device,seq,session)
+            SELECT ?,seq,? FROM inventory_recent WHERE seq=? AND seq<=?",
+            params![crate::workspace::device(), self.session, seq, self.end],
+        )?;
+        Ok(())
+    }
+}
+
 pub fn recent(db: &Connection, query: &str, offset: usize, limit: usize) -> Result<Value> {
+    changes(db, query, offset, limit, None)
+}
+
+pub fn changes(
+    db: &Connection,
+    query: &str,
+    mut offset: usize,
+    limit: usize,
+    since: Option<&Since>,
+) -> Result<Value> {
     writable(db)?;
     let tx = db.unchecked_transaction()?;
-    let (where_clause, mut args) = filter(query);
+    let (mut where_clause, mut args) = filter(query);
+    if let Some(window) = since {
+        where_clause.push_str(if where_clause.is_empty() {
+            " WHERE "
+        } else {
+            " AND "
+        });
+        where_clause.push_str(
+            "c.change!='baseline' AND c.seq<=? AND NOT EXISTS(
+                SELECT 1 FROM activity_reads a WHERE a.device=? AND a.seq=c.seq AND a.session!=?)",
+        );
+        args.push(window.end.context("更新窗口尚未打开")?.into());
+        args.push(crate::workspace::device().into());
+        args.push(window.session.clone().into());
+    }
     let from = format!(
         "FROM inventory_recent c JOIN inventory_items i ON i.id=c.item_id
         JOIN inventory_directories d ON d.id=i.directory_id {where_clause}"
     );
+    if let Some(seq) = since.and_then(|w| w.anchor) {
+        let pos: usize = tx.query_row(
+            &format!("SELECT count(*) {from} AND c.seq>{seq}"),
+            params_from_iter(args.iter()),
+            |r| r.get(0),
+        )?;
+        let n = limit.clamp(1, 1000);
+        offset = pos / n * n;
+    }
     let total: usize = tx.query_row(
         &format!("SELECT count(*) {from}"),
         params_from_iter(args.iter()),
@@ -748,7 +909,7 @@ pub fn recent(db: &Connection, query: &str, offset: usize, limit: usize) -> Resu
     args.push(i64::try_from(offset)?.into());
     let rows = {
         let mut stmt = tx.prepare(&format!(
-            "SELECT i.id,i.title,d.path,i.size,i.modified_ns,c.change {from}
+            "SELECT i.id,i.title,d.path,i.size,i.modified_ns,c.change,c.seq {from}
             ORDER BY c.change='baseline', CASE WHEN c.change!='baseline' THEN c.seq END DESC,
             i.modified_ns DESC,c.seq DESC LIMIT ? OFFSET ?"
         ))?;
@@ -757,7 +918,7 @@ pub fn recent(db: &Connection, query: &str, offset: usize, limit: usize) -> Resu
             let path=PathBuf::from(row.get::<_,String>(2)?).join(&title);
             let date=DateTime::<Utc>::from_timestamp_nanos(row.get(4)?).with_timezone(&Local);
             Ok(json!({"id":row.get::<_,i64>(0)?,"title":title,"path":path,"size":row.get::<_,u64>(3)?,
-                "modified":date.format("%Y-%m-%d %H:%M:%S").to_string(),"change":row.get::<_,String>(5)?}))
+                "modified":date.format("%Y-%m-%d %H:%M:%S").to_string(),"change":row.get::<_,String>(5)?,"seq":row.get::<_,i64>(6)?}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         result
     };

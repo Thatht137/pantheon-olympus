@@ -333,7 +333,7 @@ impl App<'_> {
                     Command::Ocr,
                 ),
                 (
-                    l.t("   清除识别索引", "   Clear extracted text").into(),
+                    l.t("   清除正文缓存", "   Clear text cache").into(),
                     Command::Text(true),
                 ),
                 (
@@ -792,7 +792,10 @@ impl App<'_> {
                 }
             }
             Text(false) | Read(_, false) => self.assist_command(cmd)?,
-            Scan if !self.demo() => self.start(Task::Scope)?,
+            Scan if !self.demo() => {
+                self.stats()?;
+                self.start(Task::Scope)?;
+            }
             _ if self.demo() => {
                 self.message = l
                     .t(
@@ -833,7 +836,14 @@ impl App<'_> {
     }
 
     pub fn overlay_event(&mut self, event: Event) -> Result<()> {
-        let code = key(&event);
+        let code = if let Event::Mouse(mouse) = event {
+            let Some(k) = self.popup.press(mouse, &mut self.overlay) else {
+                return Ok(());
+            };
+            Some(k)
+        } else {
+            key(&event)
+        };
         let mut overlay = std::mem::replace(&mut self.overlay, Overlay::None);
         match &mut overlay {
             Overlay::None => {}

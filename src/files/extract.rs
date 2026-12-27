@@ -174,7 +174,11 @@ fn finish(t: Target, mut output: Output) -> Result<Preview> {
 pub fn indexed(db: &Connection, record: &str, file: Option<&str>) -> Result<Value> {
     let mut stmt=db.prepare(
         "SELECT f.id,f.body,coalesce(x.method,'index'),x.engine,x.language,coalesce(x.pages,1),x.pdf_pages,
-            (SELECT count(*) FROM record_files a WHERE a.file_id=f.id)
+            (SELECT count(*) FROM record_files a WHERE a.file_id=f.id),
+            (SELECT count(*) FROM handoffs WHERE kind='text' AND target IN (
+                SELECT record_id FROM record_files b WHERE b.file_id=f.id)),
+            (SELECT count(*) FROM revisit_clues WHERE file_id=f.id),
+            (SELECT count(*) FROM material_groups WHERE source=f.id AND state!='applied')
          FROM record_files a JOIN files f ON f.id=a.file_id
          LEFT JOIN extractions x ON x.file_id=f.id
          WHERE a.record_id=?1 AND (?2 IS NULL OR f.id=?2) AND f.extraction_state='indexed' LIMIT 2"
@@ -185,7 +189,8 @@ pub fn indexed(db: &Connection, record: &str, file: Option<&str>) -> Result<Valu
         "body":row.get::<_,String>(1)?,"method":row.get::<_,String>(2)?,
         "engine":row.get::<_,Option<String>>(3)?,"language":row.get::<_,Option<String>>(4)?,
         "pages":row.get::<_,u32>(5)?,"pdf_pages":row.get::<_,Option<String>>(6)?,
-        "linked_records":row.get::<_,usize>(7)?,"review_state":"pending"});
+        "linked_records":row.get::<_,usize>(7)?,"review_state":"pending",
+        "handoffs":row.get::<_,usize>(8)?,"clues":row.get::<_,usize>(9)?,"groups":row.get::<_,usize>(10)?});
     ensure!(rows.next()?.is_none(), "请指定一个附件");
     Ok(value)
 }
@@ -196,10 +201,12 @@ pub fn clear(db: &Connection, expected: &Value) -> Result<Value> {
     let id = expected["record_id"].as_str().context("缺少档案编号")?;
     let file = expected["file_id"].as_str().context("缺少附件编号")?;
     ensure!(*expected == indexed(&tx, id, Some(file))?, "识别索引已变化");
-    ensure!(
-        tx.execute("DELETE FROM extractions WHERE file_id=?", [file])? == 1,
-        "仅限识别索引"
-    );
+    tx.execute("DELETE FROM extractions WHERE file_id=?", [file])?;
+    tx.execute(
+        "DELETE FROM handoffs WHERE kind='text' AND target IN (
+        SELECT record_id FROM record_files WHERE file_id=?)",
+        [file],
+    )?;
     tx.execute(
         "UPDATE files SET body='',extraction_state='unindexed' WHERE id=?",
         [file],

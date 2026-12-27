@@ -264,7 +264,17 @@ impl Deck<'_> {
                 [l.ice(), l.gold(), l.panel(), l.panel()][j],
             );
         }
-        if let Some(worker) = self
+        if let Some(job) = self.old.job.as_ref() {
+            cell(
+                f,
+                io,
+                w + 1,
+                4,
+                20,
+                &format!("IDX  {}", job.count.load(Ordering::Relaxed)),
+                l.good(),
+            )
+        } else if let Some(worker) = self
             .observer
             .as_ref()
             .filter(|w| w.scanning.load(Ordering::Acquire))
@@ -299,12 +309,16 @@ impl Deck<'_> {
         self.navigation(f, g.nav);
         if !g.main.is_empty() {
             let total = self.view.rows.len();
-            let label = format!(
-                "2 {} / {}/{}",
-                l.t("活跃项目", "Projects"),
-                (self.view.pos + 1).min(total),
-                total
-            );
+            let label = if total == 0 {
+                format!("2 {}", l.t("项目", "Projects"))
+            } else {
+                format!(
+                    "2 {} / {}/{}",
+                    l.t("活跃项目", "Projects"),
+                    (self.view.pos + 1).min(total),
+                    total
+                )
+            };
             let area = l.box_in(f, g.main, &label, self.view.zone == Zone::Main);
             let width = area.width;
             let full = width >= 57;
@@ -323,17 +337,19 @@ impl Deck<'_> {
             } else if width >= 30 {
                 cols.push((23, 9, "STATE"));
             }
-            line(f, area, 0, l.strip());
-            for &(x, w, title) in &cols {
-                cell(
-                    f,
-                    area,
-                    x,
-                    0,
-                    w,
-                    title,
-                    l.strip().fg(l.ice().fg.unwrap_or_default()),
-                )
+            if total > 0 {
+                line(f, area, 0, l.strip());
+                for &(x, w, title) in &cols {
+                    cell(
+                        f,
+                        area,
+                        x,
+                        0,
+                        w,
+                        title,
+                        l.strip().fg(l.ice().fg.unwrap_or_default()),
+                    )
+                }
             }
             let n = usize::from(area.height.saturating_sub(1));
             let first = offset(self.view.pos, total, n);
@@ -402,7 +418,7 @@ impl Deck<'_> {
                 .into_iter()
                 .enumerate()
                 {
-                    let r = part(area, 0, i as u16 + 1, width, 1);
+                    let r = part(area, 0, i as u16, width, 1);
                     cell(
                         f,
                         r,
@@ -461,7 +477,12 @@ impl Deck<'_> {
                 }
                 let repo = self.repository(field(row, "id"));
                 if let Some(branch) = repo["branch"].as_str() {
-                    cell(f, r, 0, 8, r.width, &format!("Git  {branch}"), l.soft());
+                    let info = if repo["cached"] == true {
+                        format!("Git  {branch}  {}", field(repo, "sampled"))
+                    } else {
+                        format!("Git  {branch}")
+                    };
+                    cell(f, r, 0, 8, r.width, &info, l.soft());
                 }
                 if row["touched"].is_number() {
                     cell(
@@ -524,16 +545,43 @@ impl Deck<'_> {
                     if selected { style } else { l.soft() },
                 );
                 cell(f, a, 12, y, 11, field(e, "source"), style);
-                cell(f, a, 24, y, 35, field(e, "title"), style);
-                if a.width > 60 {
+                let anchor = field(e, "anchor");
+                let target = std::path::Path::new(anchor);
+                let result = if target.is_absolute()
+                    && matches!(
+                        field(e, "source"),
+                        "OPEN" | "EDIT" | "LINK" | "NOTE" | "FOLDER"
+                    ) {
+                    target
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(anchor)
+                } else {
+                    anchor
+                };
+                let split = if result.is_empty() {
+                    a.width
+                } else {
+                    (a.width / 2).clamp(37, 54)
+                };
+                cell(
+                    f,
+                    a,
+                    24,
+                    y,
+                    split.saturating_sub(25),
+                    field(e, "title"),
+                    style,
+                );
+                if split < a.width {
                     cell(
                         f,
                         a,
-                        60,
+                        split,
                         y,
-                        a.width - 60,
-                        &path(field(e, "anchor"), a.width - 60),
-                        l.soft(),
+                        a.width - split,
+                        &result.split_whitespace().collect::<Vec<_>>().join(" "),
+                        if selected { style } else { l.soft() },
                     );
                 }
                 self.hit(part(a, 0, y, a.width, 1), Hit::Select(Zone::Feed, i));

@@ -203,7 +203,7 @@ fn tools_are_isolated_in_demo() {
     let profiles = lab.ok("demo", &["prometheus", "星桥 传感 year:2027"]);
     assert!(!profiles["rows"].as_array().unwrap().is_empty());
     let report = lab.ok("demo", &["doctor"]);
-    assert_eq!(report["schema"], 10);
+    assert_eq!(report["schema"], 11);
     assert_eq!(report["cloud"], false);
     for args in [
         vec!["prometheus", "--source", "not-a-snapshot"],
@@ -235,6 +235,12 @@ fn upgrade_backup_remains_compatible_and_grants_do_not_restore() {
         INSERT INTO settings VALUES('mode','local');
         INSERT INTO records(id,kind,title) VALUES('e','experiment','蓝桥');").unwrap();
     drop(db);
+    assert!(!lab.run("stage", &["doctor"]).status.success());
+    let status = lab.ok("stage", &["upgrade"]);
+    assert_eq!(status["plan"]["from"], 2);
+    assert_eq!(status["upgraded"], false);
+    assert!(!dir.join("backups").exists());
+    assert_eq!(lab.ok("stage", &["upgrade", "--apply"])["upgraded"], true);
     assert_eq!(lab.ok("stage", &["doctor"])["integrity"], "ok");
     lab.ok("stage", &["doctor"]);
     let copies: Vec<_> = fs::read_dir(dir.join("backups"))

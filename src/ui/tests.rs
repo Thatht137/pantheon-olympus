@@ -621,3 +621,16 @@ fn recent_view_and_suggested_group_review() {
     assert!(app.rows.is_empty());
     assert_eq!(crate::files::inventory::count(&db).unwrap(), 2);
 }
+
+#[test]
+fn capture_and_lookup_bindings_leave_reserved_keys_alone() {
+    let map = Shortcuts::parse("R", "b").unwrap();
+    assert_eq!(map.map('r'), Some('n'));
+    assert_eq!(map.map('b'), Some('k'));
+    assert_eq!(map.map('k'), None);
+    assert_eq!(map.map('c'), Some('c'));
+    assert_eq!(map.label("Ctrl+K   全库查找"), "Ctrl+B   全库查找");
+    for v in ["", "c", "z", "m", "P", "v", "b", "Ctrl+n"] {
+        assert!(Shortcuts::parse(v, "B").is_err());
+    }
+}

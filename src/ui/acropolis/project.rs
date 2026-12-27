@@ -40,17 +40,26 @@ impl View {
 }
 
 impl Deck<'_> {
-    pub(super) fn load_docs(&mut self) -> Result<()> {
-        let last = self.doc().map(|r| field(r, "path").to_owned());
-        self.view.docs = ws::docs(self.old.db, self.id())?;
-        self.view.detail = catalog::neighbors(self.old.db, self.id())?;
+    pub(super) fn load_docs(&mut self, resume: bool) -> Result<()> {
+        let last = if resume {
+            None
+        } else {
+            self.doc().map(|r| field(r, "path").to_owned())
+        };
         let path = last
             .as_deref()
-            .unwrap_or_else(|| field(self.current(), "anchor"));
-        if let Some(i) = self.view.docs.iter().position(|d| d["path"] == path) {
-            self.view.side = BUTTONS + i
-        } else {
-            self.view.side = self.view.side.min(BUTTONS - 1)
+            .unwrap_or_else(|| field(self.current(), "anchor"))
+            .to_owned();
+        self.view.docs = ws::docs(self.old.db, self.id(), &path)?;
+        self.view.detail = catalog::neighbors(self.old.db, self.id())?;
+        if resume || last.is_some() {
+            if let Some(i) = self.view.docs.iter().position(|d| d["path"] == path) {
+                self.view.side = BUTTONS + i
+            } else if resume || self.view.docs.is_empty() {
+                self.view.side = 0;
+            } else {
+                self.view.side = self.view.side.min(BUTTONS + self.view.docs.len() - 1);
+            }
         }
         Ok(())
     }
@@ -258,6 +267,13 @@ impl Deck<'_> {
             }
             if !repo.is_null() {
                 lines.push(String::new());
+                if repo["cached"] == true {
+                    lines.push(format!(
+                        "{}  {}",
+                        l.t("上次读取", "Last read"),
+                        field(repo, "sampled")
+                    ));
+                }
                 lines.extend(
                     array(repo, "detail")
                         .iter()
@@ -338,6 +354,8 @@ impl Deck<'_> {
         let l = self.old.look;
         let mut out = vec![field(r, "title").to_owned()];
         for key in [
+            "owner",
+            "next_step",
             "reason",
             "summary",
             "snippet",
@@ -375,7 +393,10 @@ impl Deck<'_> {
         }
         for what in ["paths", "files", "samples"] {
             for item in array(r, what) {
-                out.push(field(item, if what == "samples" { "title" } else { "path" }).into());
+                let name = field(item, if what == "samples" { "title" } else { "path" });
+                if !name.is_empty() && name != field(r, "path") {
+                    out.push(name.into());
+                }
             }
         }
         out
@@ -391,7 +412,16 @@ impl Deck<'_> {
             self.view.page.name(l)
         };
         if !g.main.is_empty() {
-            let title = format!("2  {label}  {}", self.view.query);
+            let title = if detail {
+                format!("2  {label}")
+            } else {
+                format!(
+                    "2  {label}  {}/{}   {}",
+                    (self.view.pos + 1).min(self.view.rows.len()),
+                    self.view.rows.len(),
+                    self.view.query
+                )
+            };
             let r = l.box_in(f, g.main, &title, self.view.zone == Zone::Main);
             if detail {
                 self.lines(f, r, &self.record_lines(self.current()));
@@ -402,11 +432,22 @@ impl Deck<'_> {
                         f,
                         r,
                         1,
-                        1,
+                        0,
                         r.width,
                         l.t("没有匹配记录", "No matches"),
                         l.soft(),
                     );
+                    for (i, (label, act)) in self.empty_search().into_iter().enumerate() {
+                        let y = i as u16 + 2;
+                        let style = if self.view.pos == i {
+                            l.selected()
+                        } else {
+                            l.panel()
+                        };
+                        line(f, r, y, style);
+                        cell(f, r, 1, y, r.width, label, style);
+                        self.hit(part(r, 0, y, r.width, 1), Hit::Act(act));
+                    }
                 }
                 let n = usize::from(r.height) / 2;
                 let start = offset(self.view.pos, total, n);
@@ -479,7 +520,9 @@ impl Deck<'_> {
                 self.record_lines(value)
             };
             self.lines(f, r, &lines);
-            self.hit(r, Hit::Select(Zone::Side, 0));
+            if !self.view.rows.is_empty() {
+                self.hit(r, Hit::Select(Zone::Side, 0));
+            }
         }
     }
 }

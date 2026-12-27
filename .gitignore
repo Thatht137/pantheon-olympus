@@ -25,6 +25,7 @@
 !/src/ui/acropolis/recall/
 !/src/tasks/
 !/src/ui/acropolis/control/
+!/src/db/
 !/tests/
 
 !/.github/ISSUE_TEMPLATE/bug.md
@@ -64,9 +65,12 @@
 !/migrations/008_materials.sql
 !/migrations/009_memory.sql
 !/migrations/010_tasks.sql
+!/migrations/011_lookup.sql
 !/scripts/acropolis.py
 !/scripts/benchmark.py
 !/scripts/connect.ps1
+!/scripts/latency.py
+!/scripts/latency_win.py
 !/scripts/managed.py
 !/scripts/package.py
 !/scripts/privacy.py
@@ -80,6 +84,7 @@
 !/src/catalog/tests.rs
 !/src/catalog/views.rs
 !/src/db.rs
+!/src/db/upgrade.rs
 !/src/demo.rs
 !/src/files.rs
 !/src/files/extract.rs
@@ -151,6 +156,7 @@
 !/src/ui/harness.rs
 !/src/ui/icons.rs
 !/src/ui/paint.rs
+!/src/ui/start.rs
 !/src/ui/tests.rs
 !/src/ui/view.rs
 !/src/ui/window.rs

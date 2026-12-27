@@ -11,7 +11,8 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = [
     "README.md", "PRIVACY.md", "SECURITY.md", "LICENSE", "LICENSE-OPTIONS.md",
-    "CHANGELOG.md", "docs/catalog.md", "docs/tui.md", "docs/TESTING.md", "config.example.env",
+    "assets/TT2020-OFL.txt", "assets/Fluent-MIT.txt",
+    "CHANGELOG.md", "assets/olympus.png", "docs/catalog.md", "docs/tui.md", "docs/TESTING.md", "config.example.env",
     "DEPENDENCIES.txt", "docs/extensions.md", "docs/harness.md", "scripts/snapshot.py", "scripts/connect.ps1",
 ]
 RULES = {
@@ -70,10 +71,6 @@ def pack(binary, out, target):
     if not entries[binary_name].startswith(signature) or match[1].encode() not in entries[binary_name]:
         raise SystemExit("binary target or version mismatch")
     if target == "windows-x64":
-        for name in ("TT2020-OFL.txt", "Fluent-MIT.txt"):
-            if "assets/" + name not in source:
-                raise SystemExit("missing license in source manifest")
-            entries["assets/" + name] = (ROOT / "assets" / name).read_bytes()
         for name in ("TT2020StyleE-Regular.ttf", "fluent.bmp"):
             if ("assets/" + name not in source
                     or (ROOT / "assets" / name).read_bytes() not in entries[binary_name]):

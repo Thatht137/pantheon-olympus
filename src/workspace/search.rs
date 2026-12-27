@@ -1,6 +1,40 @@
 use super::*;
 use rusqlite::params_from_iter;
 
+pub fn condition(token: &str) -> bool {
+    let Some((k, v)) = token.split_once(':') else {
+        return false;
+    };
+    match k {
+        "year" => v.len() == 4 && v.bytes().all(|c| c.is_ascii_digit()),
+        "type" | "tag" | "status" | "project" => !v.is_empty(),
+        _ => false,
+    }
+}
+
+pub fn without_filter(query: &str, skip: Option<usize>) -> String {
+    query
+        .split_whitespace()
+        .enumerate()
+        .filter_map(|(i, t)| (!(condition(t) && skip.is_none_or(|n| n == i))).then_some(t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn unindexed(db: &Connection) -> Result<(usize, usize)> {
+    let files: usize = db.query_row(
+        "SELECT count(*) FROM files WHERE extraction_state!='indexed'",
+        [],
+        |r| r.get(0),
+    )?;
+    let names: usize = db.query_row(
+        "SELECT coalesce(sum(files),0) FROM inventory_sources",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok((files, names))
+}
+
 pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
     let q = q.trim();
     ensure!(
@@ -8,9 +42,30 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
         "请填写 1 到 200 字"
     );
     if files_only {
-        let mut out=rows(db,"SELECT l.path,l.file_id,f.id,r.title,'file' AS kind,l.state,'原件路径' AS reason
+        let words = q.split_whitespace().collect::<Vec<_>>();
+        let clauses = words
+            .iter()
+            .map(|_| "instr(lower(l.path),lower(?))>0")
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let mut out = rows(
+            db,
+            &format!(
+                "SELECT l.path,l.file_id,f.id,r.title,'file' AS kind,l.state,'原件路径' AS reason
             FROM locations l JOIN files f ON l.file_id=f.id JOIN records r ON f.id=r.id
-            WHERE instr(lower(l.path),lower(?)) AND l.state!='changed' ORDER BY l.path COLLATE NOCASE LIMIT 300",[q])?;
+            WHERE {clauses} AND l.state!='changed' ORDER BY l.path COLLATE NOCASE,l.path LIMIT 300"
+            ),
+            params_from_iter(words),
+        )?;
+        for r in &mut out {
+            let name = r["path"]
+                .as_str()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|p| p.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            r["title"] = json!(name);
+        }
         if !db::is_demo(db) {
             let page = files::inventory::list(db, q, 0, 300)?;
             let seen = out
@@ -65,9 +120,6 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
             }
             _ => {
                 let mut text = word.to_ascii_lowercase();
-                if text == "国奖" {
-                    text = "国家级".to_owned();
-                }
                 let plain_year = text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit());
                 if !plain_year {
                     text = db
@@ -75,8 +127,16 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
                             r.get(0)
                         })
                         .optional()?
-                        .unwrap_or(text);
+                        .unwrap_or_else(|| {
+                            if text == "国奖" {
+                                "国家级".into()
+                            } else {
+                                text.clone()
+                            }
+                        })
+                        .to_ascii_lowercase();
                 }
+                let alternate = text != word.to_ascii_lowercase();
                 args.push(text);
                 if first.is_none() && !plain_year {
                     first = Some(param.clone())
@@ -86,7 +146,9 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
                 } else {
                     String::new()
                 };
-                format!("r.id IN (
+                let matching = |p: &str| {
+                    let param = p;
+                    format!("r.id IN (
                     SELECT id FROM records WHERE instr(lower(title),{param}) OR instr(lower(summary),{param})
                          OR (number IS NOT NULL AND (printf('%02d',number)={param} OR cast(number AS TEXT)={param}))
                     UNION ALL SELECT record_id FROM aliases WHERE instr(lower(alias),{param})
@@ -100,6 +162,14 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
                               WHERE l.state!='changed' AND instr(lower(l.path),{param})
                     UNION ALL SELECT a.record_id FROM files f JOIN record_files a ON a.file_id=f.id WHERE instr(lower(f.body),{param})
                     {date})")
+                };
+                if alternate {
+                    let raw = format!("?{}", args.len() + 1);
+                    args.push(word.to_ascii_lowercase());
+                    format!("({} OR {})", matching(&param), matching(&raw))
+                } else {
+                    matching(&param)
+                }
             }
         };
         tests.push(condition);

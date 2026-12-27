@@ -6,7 +6,7 @@ use super::{
     work::{array, field, App},
     Key, Look,
 };
-use crate::{db, journal, monitor, prometheus};
+use crate::{db, files::inventory, journal, monitor, prometheus};
 use anyhow::{Context, Result};
 use ratatui::{
     layout::Rect,
@@ -81,7 +81,7 @@ impl Page {
         stop: &AtomicBool,
     ) -> Result<Value> {
         match self {
-            Self::Git => monitor::repositories_until(db, stop),
+            Self::Git => monitor::approved_repositories(db, stop),
             Self::Revisit => journal::revisit(db, query),
             Self::Yearbook => journal::yearbook(db, year),
             Self::Prometheus => prometheus::browse(db, db::snapshot_path(db)?.as_deref(), query),
@@ -96,6 +96,9 @@ const FILE_PAGE: usize = 128;
 struct FileCursor {
     collection: Option<String>,
     recent: bool,
+    window: Option<inventory::Since>,
+    arrivals: usize,
+    merging: bool,
     anchor: Option<String>,
     marked: BTreeMap<i64, i64>,
     can_switch: bool,
@@ -143,6 +146,7 @@ fn file_page(
     query: &str,
     scope: Option<&str>,
     recent: bool,
+    window: Option<&inventory::Since>,
     offset: usize,
     stop: &AtomicBool,
 ) -> Result<Value> {
@@ -150,7 +154,8 @@ fn file_page(
         return Ok(Value::Null);
     }
     let read = |base| match scope {
-        _ if recent => crate::files::inventory::recent(db, query, base, FILE_PAGE),
+        _ if window.is_some() => inventory::changes(db, query, base, FILE_PAGE, window),
+        _ if recent => inventory::recent(db, query, base, FILE_PAGE),
         Some(id) => crate::files::inventory::collection(db, id, query, base, FILE_PAGE),
         None => crate::files::inventory::list(db, query, base, FILE_PAGE),
     };
@@ -201,6 +206,9 @@ pub(super) struct Desk {
     stop: Arc<AtomicBool>,
     failure: String,
     files: FileCursor,
+    pub controls: Vec<(Rect, Key)>,
+    pub cells: Vec<(Rect, usize)>,
+    pub table_area: Rect,
 }
 
 impl Drop for Desk {
@@ -226,6 +234,9 @@ impl Desk {
             stop: Arc::default(),
             failure: String::new(),
             files: FileCursor::default(),
+            controls: vec![],
+            cells: vec![],
+            table_area: Rect::default(),
         }
     }
     pub fn len(&self) -> usize {
@@ -240,7 +251,7 @@ impl Desk {
             (self.pos, self.len())
         }
     }
-    fn current(&self) -> Option<&Value> {
+    pub fn current(&self) -> Option<&Value> {
         array(&self.data, "rows").get(*self.visible.get(self.pos)?)
     }
     fn file_key(row: &Value) -> Option<i64> {
@@ -359,6 +370,9 @@ impl Desk {
                     self.files.slot = i;
                 }
             }
+            if let Some(w) = &mut self.files.window {
+                w.anchor = None;
+            }
             self.files.target = self.position().0;
         }
         if let Some(pid) = selected {
@@ -409,6 +423,7 @@ impl Desk {
         let offset = self.files.offset();
         let scope = self.files.collection.clone();
         let recent = self.files.recent;
+        let window = self.files.window.clone();
         self.waiting = Some(thread::Builder::new().name("olympus-files".into()).spawn(
             move || {
                 if stop.load(Ordering::Relaxed) {
@@ -418,13 +433,42 @@ impl Desk {
                 if let Ok(mut slot) = interrupt.lock() {
                     *slot = Some(conn.get_interrupt_handle());
                 }
-                file_page(&conn, &query, scope.as_deref(), recent, offset, &stop)
+                file_page(
+                    &conn,
+                    &query,
+                    scope.as_deref(),
+                    recent,
+                    window.as_ref(),
+                    offset,
+                    &stop,
+                )
             },
         )?);
         Ok(())
     }
 
+    pub fn merging(&mut self) -> bool {
+        std::mem::take(&mut self.files.merging)
+    }
+    pub fn arrivals(&mut self, db: &Connection) -> Result<()> {
+        if let Some(window) = &self.files.window {
+            self.files.arrivals = window.arrivals(db)?;
+        }
+        Ok(())
+    }
+    fn mark(&self, db: &Connection) -> Result<()> {
+        if let (Some(w), Some(seq)) = (
+            &self.files.window,
+            self.current().and_then(|r| r["seq"].as_i64()),
+        ) {
+            w.mark(db, seq)?;
+        }
+        Ok(())
+    }
     pub fn refresh_files(&mut self, db: &Connection, name: &str) -> Result<()> {
+        if self.files.window.is_some() {
+            return self.arrivals(db);
+        }
         if self.files.target > 0 {
             self.files.anchor = self
                 .current()
@@ -444,6 +488,7 @@ impl Desk {
                 row["id"].as_i64().context("缺少文件编号")?
             };
             crate::files::locate_inventory(db, id)?;
+            self.mark(db)?;
         }
         Ok(())
     }
@@ -463,6 +508,7 @@ impl Desk {
                     &self.query,
                     self.files.collection.as_deref(),
                     self.files.recent,
+                    self.files.window.as_ref(),
                     self.files.offset(),
                     &self.stop,
                 ));
@@ -525,7 +571,7 @@ impl Desk {
         self.pos = 0;
     }
 
-    fn record_id(&self) -> Option<String> {
+    pub fn record_id(&self) -> Option<String> {
         let key = match self.page {
             Page::Revisit | Page::Yearbook => "id",
             Page::Git => "project_id",
@@ -560,11 +606,33 @@ impl App<'_> {
         }
         let mut desk = Desk::new(Page::Files, false);
         desk.files.recent = true;
+        if let Some(w) = &mut self.since {
+            if w.end.is_none() {
+                w.advance(self.db)?;
+            }
+            desk.files.window = Some(w.clone());
+            desk.arrivals(self.db)?;
+        }
         desk.files.can_switch = true;
         desk.refresh(self.db, self.name)?;
         self.previous_desk = None;
         self.desk = Some(desk);
         Ok(())
+    }
+
+    pub fn merge_changes(&mut self) -> Result<()> {
+        let (Some(w), Some(desk)) = (&mut self.since, &mut self.desk) else {
+            return Ok(());
+        };
+        w.advance(self.db)?;
+        let mut window = w.clone();
+        window.anchor = desk.current().and_then(|r| r["seq"].as_i64());
+        desk.files.anchor = desk
+            .current()
+            .and_then(|r| r["path"].as_str().map(str::to_owned));
+        desk.files.window = Some(window);
+        desk.files.arrivals = 0;
+        desk.refresh(self.db, self.name)
     }
 
     pub fn reveal_original(&mut self) -> Result<()> {
@@ -656,7 +724,10 @@ impl App<'_> {
             }
             Key::Char('a') if page == Page::Files && desk.files.can_switch => {
                 desk.clear_marks();
-                if desk.files.recent {
+                if desk.files.window.take().is_some() {
+                    desk.files.arrivals = 0;
+                    desk.files.merging = false;
+                } else if desk.files.recent {
                     desk.files.recent = false;
                     desk.files.collection = None;
                     desk.files.can_switch = self
@@ -699,6 +770,11 @@ impl App<'_> {
             Key::End => desk.pos = last,
             Key::PageUp => desk.pos = desk.pos.saturating_sub(10),
             Key::PageDown => desk.pos = (desk.pos + 10).min(last),
+            Key::Char('r') if desk.files.window.is_some() => {
+                desk.files.merging = self.db.path().is_some_and(|p| !p.is_empty());
+                self.merge_changes()?;
+                self.sync_files()?;
+            }
             Key::Char('r') if page == Page::Files && !desk.demo => self.sync_files()?,
             Key::Char('r') if !desk.loading() => desk.refresh(self.db, self.name)?,
             Key::Char(c @ ('[' | ']')) if page == Page::Yearbook && !desk.loading() => {
@@ -723,7 +799,8 @@ impl App<'_> {
                 self.go(&id)?;
                 self.focus = super::work::Focus::Detail;
             }
-            Key::Enter if desk.len() > 0 => {
+            Key::Enter if desk.len() > 0 && !desk.loading() => {
+                desk.mark(self.db)?;
                 let lines = desk.detail_lines(self.look);
                 let title = field(desk.current().unwrap(), "title").to_owned();
                 self.sheet(&title, lines, None, None);
@@ -836,6 +913,7 @@ impl Desk {
     }
     fn title(&self, l: Look) -> String {
         let mut title = match self.files.collection.as_deref() {
+            _ if self.files.window.is_some() => l.t("自上次以来", "Since last visit"),
             _ if self.files.recent => l.t("最近更新", "Recent"),
             Some("") => l.t("精选文件", "Selected files"),
             Some(id) if id.starts_with("draft:") => l.t("待核实", "Pending"),
@@ -843,6 +921,13 @@ impl Desk {
             None => self.page.title(l),
         }
         .to_owned();
+        if self.files.arrivals > 0 {
+            title.push_str(&format!(
+                "    {} {}",
+                l.t("另有", "More"),
+                self.files.arrivals
+            ));
+        }
         if !self.files.marked.is_empty() {
             title.push_str(&format!(
                 "  {} {}",
@@ -896,7 +981,7 @@ impl Desk {
         lines
     }
 
-    fn sidebar(&self, f: &mut Frame, area: Rect, l: Look) {
+    fn sidebar(&mut self, f: &mut Frame, area: Rect, l: Look) {
         let h = if area.height >= 16 { 11 } else { area.height };
         let nav = l.box_in(f, head(area, h), l.t("F4  工具", "F4  Tools"), false);
         let selected = PAGES
@@ -927,7 +1012,10 @@ impl Desk {
                 Span::styled(page.icon(), style),
                 Span::styled(format!(" {}", page.title(l)), style),
             ]);
-            f.render_widget(Paragraph::new(row), head(skip(nav, y), 1));
+            let target = head(skip(nav, y), 1);
+            self.controls
+                .push((target, Key::Char((b'1' + i as u8) as char)));
+            f.render_widget(Paragraph::new(row), target);
         }
         if area.height <= h {
             return;
@@ -1058,7 +1146,8 @@ impl Desk {
         }
     }
 
-    fn table(&self, f: &mut Frame, area: Rect, l: Look) {
+    fn table(&mut self, f: &mut Frame, area: Rect, l: Look) {
+        self.table_area = area;
         let inner = l.box_in(f, area, &self.title(l), true);
         if self.len() == 0 {
             let label = if self.loading() {
@@ -1073,10 +1162,14 @@ impl Desk {
                     Page::Yearbook => l.t("尚无事件", "No events"),
                     Page::Revisit => l.t("暂无搁置的实验", "No paused experiments"),
                     Page::Prometheus => l.t("尚无匹配的导师", "No matching profiles"),
+                    Page::Files if self.files.window.is_some() => l.t("没有新变化", "No changes"),
                     Page::Files => l.t("尚无索引文件", "No indexed files"),
                     _ => l.t("暂无数据", "No data"),
                 }
             };
+            if self.files.window.is_some() && !self.timestamp().is_empty() {
+                l.text(f, inner, 2, &format!(" {}", self.timestamp()), l.soft());
+            }
             for (i, line) in wrap(label, inner.width.saturating_sub(2))
                 .into_iter()
                 .enumerate()
@@ -1225,10 +1318,9 @@ impl Desk {
                     },
                 ),
             ]);
-            f.render_widget(
-                Paragraph::new(line).style(base),
-                head(skip(rows, i as u16), 1),
-            );
+            let target = head(skip(rows, i as u16), 1);
+            self.cells.push((target, i + start));
+            f.render_widget(Paragraph::new(line).style(base), target);
         }
     }
 
@@ -1428,7 +1520,18 @@ impl Desk {
         }
     }
 
-    pub fn draw(&self, f: &mut Frame, area: Rect, l: Look) {
+    pub fn choose_row(&mut self, index: usize) {
+        if index < self.len() && !self.loading() {
+            self.pos = index;
+            if self.page == Page::Files {
+                self.files.target = self.position().0;
+            }
+        }
+    }
+
+    pub fn draw(&mut self, f: &mut Frame, area: Rect, l: Look) {
+        self.controls.clear();
+        self.cells.clear();
         let mut main = area;
         if area.width >= 80 {
             let (nav, content) = columns(area, if l.en { 23 } else { 20 });
@@ -1476,7 +1579,9 @@ impl Desk {
             if self.files.can_switch {
                 hints.push((
                     "a",
-                    if self.files.recent || self.files.collection.is_some() {
+                    if self.files.window.is_some() {
+                        l.t("历史", "History")
+                    } else if self.files.recent || self.files.collection.is_some() {
                         l.t("全部", "All")
                     } else {
                         l.t("精选", "Selected")
@@ -1606,6 +1711,36 @@ mod tests {
         assert_eq!(app.desk.as_ref().unwrap().position(), (0, 257));
         app.desk_key(Key::F(5))?;
         assert!(app.desk.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn since_stays_fixed_and_merges_around_the_selected_file() -> Result<()> {
+        let db = indexed()?;
+        db.execute_batch("INSERT INTO settings VALUES('mode','local');
+           INSERT INTO inventory_recent(item_id,change) VALUES(1,'baseline'),(2,'added'),(3,'modified')")?;
+        let mut app = App::prepare(&db, "scratch", Look::new(true, false), false)?;
+        app.open_recent()?;
+        assert_eq!(app.desk.as_ref().unwrap().position(), (0, 2));
+        app.desk_key(Key::Enter)?;
+        app.overlay = super::super::Overlay::None;
+        db.execute_batch("INSERT INTO inventory_recent(item_id,change) SELECT id,'added' FROM inventory_items WHERE id>3")?;
+        let d = app.desk.as_mut().unwrap();
+        d.refresh_files(&db, "scratch")?;
+        assert_eq!(d.position(), (0, 2));
+        assert_eq!(d.files.arrivals, 254);
+        assert_eq!(d.current().unwrap()["id"], 3);
+        app.desk_key(Key::Char('r'))?;
+        let d = app.desk.as_ref().unwrap();
+        assert_eq!(d.current().unwrap()["id"], 3);
+        assert_eq!(d.position(), (254, 256));
+        let mut fresh = App::prepare(&db, "scratch", Look::new(true, false), false)?;
+        fresh.open_recent()?;
+        assert_eq!(fresh.desk.as_ref().unwrap().position(), (0, 255));
+        fresh.desk_search("样本003".into())?;
+        assert_eq!(fresh.desk.as_ref().unwrap().position(), (0, 0));
+        fresh.desk_key(Key::Char('a'))?;
+        assert_eq!(fresh.desk.as_ref().unwrap().position(), (0, 1));
         Ok(())
     }
 

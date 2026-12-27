@@ -186,6 +186,9 @@ pub(super) struct App<'a> {
     pub query: String,
     pub overlay: Overlay,
     pub message: String,
+    pub since: Option<files::inventory::Since>,
+    classic: bool,
+    pub popup: super::view::Popup,
     pub watch: Option<files::inventory::watch::Watch>,
     pub job: Option<Job>,
     pub worker: Option<super::assist::Worker>,
@@ -232,6 +235,9 @@ impl<'a> App<'a> {
             query: String::new(),
             overlay: Overlay::None,
             message: String::new(),
+            since: (!eager && name != "demo").then(files::inventory::Since::begin),
+            classic: eager,
+            popup: super::view::Popup::new(eager),
             watch: None,
             job: None,
             worker: None,
@@ -625,12 +631,14 @@ impl<'a> App<'a> {
             self.watch = None;
         }
         if changed {
-            if let Some(desk) = &mut self.desk {
+            if self.desk.as_mut().is_some_and(|d| d.merging()) {
+                self.merge_changes()?;
+            } else if let Some(desk) = &mut self.desk {
                 if desk.page == super::desk::Page::Files {
                     desk.refresh_files(self.db, self.name)?;
                 }
             }
-            if self.section != Section::Settings && self.lens != Lens::Graph {
+            if self.classic && self.section != Section::Settings && self.lens != Lens::Graph {
                 let selected = self.id().to_owned();
                 self.stats()?;
                 self.refresh(&selected)?;
@@ -670,10 +678,12 @@ impl<'a> App<'a> {
             } else {
                 format!("{}  {}", l.t("扫描异常", "Issues"), result["errors"])
             };
-            self.stats()?;
-            if self.section != Section::Settings {
-                let selected = self.id().to_owned();
-                self.refresh(&selected)?;
+            if self.classic {
+                self.stats()?;
+                if self.section != Section::Settings {
+                    let selected = self.id().to_owned();
+                    self.refresh(&selected)?;
+                }
             }
         } else if job.stop.load(Ordering::Relaxed) {
             self.message = l.t("已取消预览。", "Preview cancelled.").into();

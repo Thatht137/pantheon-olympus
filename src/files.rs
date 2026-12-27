@@ -203,6 +203,11 @@ fn validate_root(db: &Connection, path: &Path) -> Result<PathBuf> {
     writable(db)?;
     let root = trusted_directory(path)?;
     ensure!(root.parent().is_some(), "请逐个选择项目目录，不可授权整盘");
+    ensure!(
+        !inventory::unavailable(&fs::symlink_metadata(&root)?)
+            && !root.join(".olympusignore").try_exists()?,
+        "目录已排除或离线"
+    );
     ensure!(!root.file_name().is_some_and(excluded)
         && !root.components().any(|c| matches!(c, Component::Normal(s) if matches!(
             s.to_string_lossy().to_ascii_lowercase().as_str(), ".ssh"|".git"|".gnupg"|".aws"|".kube"|".hg"|".svn"))),

@@ -22,13 +22,16 @@ impl Deck<'_> {
         let q = query.clone();
         let interrupt = Arc::new(std::sync::Mutex::new(None));
         let handle = interrupt.clone();
+        let (ready, notice) = std::sync::mpsc::channel();
         let job = thread::spawn(move || {
             let conn = db::open(&key, false)?;
             *handle.lock().unwrap() = Some(conn.get_interrupt_handle());
             if Arc::strong_count(&handle) == 1 {
                 return Ok(Vec::new());
             }
-            ws::find(&conn, &q, files)
+            let result = ws::find(&conn, &q, files);
+            let _ = ready.send(());
+            result
         });
         self.lookup = Some(Lookup {
             workspace,
@@ -38,6 +41,10 @@ impl Deck<'_> {
             job: Some(job),
             interrupt,
         });
+        // 合并同一帧内完成的查询，避免先重绘旧页。
+        if notice.recv_timeout(Duration::from_millis(25)).is_ok() {
+            return self.finish_find();
+        }
         self.old.message = self.old.look.t("查找中", "Searching").into();
         Ok(())
     }
@@ -61,7 +68,18 @@ impl Deck<'_> {
         view.query = query;
         view.files_only = files;
         self.old.message.clear();
+        if let Some(term) = view
+            .query
+            .split_whitespace()
+            .find(|s| s.contains(':') && !s.contains(['\\', '/']) && !ws::condition(s))
+        {
+            self.old.message = format!("{}  {term}", self.old.look.t("按原文查找", "Literal text"));
+        }
         if self.view.page == Page::Search && self.view.query == view.query {
+            let id = self.id();
+            if !id.is_empty() {
+                view.keep(id);
+            }
             self.view = view;
         } else {
             if self.legacy || self.old.desk.is_some() {
@@ -136,7 +154,7 @@ impl Deck<'_> {
                     view.scroll = 0;
                     if view.page == Page::Projects {
                         view.side = 0;
-                        self.load_docs()?;
+                        self.load_docs(true)?;
                     } else if matches!(view.page, Page::Search | Page::Review) {
                         self.select_result()?;
                     }
@@ -162,6 +180,9 @@ impl Deck<'_> {
             Zone::Nav if v.page != Page::Projects => (self.nav, PAGES.len()),
             Zone::Main if v.page == Page::Projects => (v.side, project::BUTTONS + v.docs.len()),
             Zone::Main if v.page == Page::Home && v.rows.is_empty() => (v.pos, 3),
+            Zone::Main if v.page == Page::Search && v.rows.is_empty() => {
+                (v.pos, self.empty_search().len())
+            }
             Zone::Side => (v.scroll, 10000),
             _ if v.page == Page::Detail => (v.scroll, 10000),
             _ => (v.pos, v.rows.len()),
@@ -174,6 +195,16 @@ impl Deck<'_> {
         }
         let point = (e.column, e.row).into();
         if matches!(e.kind, Mouse::ScrollUp | Mouse::ScrollDown) {
+            if let Some(d) = &self.old.desk {
+                if d.table_area.contains(point) {
+                    self.old.desk_key(if e.kind == Mouse::ScrollUp {
+                        Key::Up
+                    } else {
+                        Key::Down
+                    })?;
+                }
+                return Ok(());
+            }
             let g = if self.view.page == Page::Monitor {
                 control::grid(self.size, self.view.zone)
             } else {
@@ -201,6 +232,9 @@ impl Deck<'_> {
             .find(|(r, _)| r.contains(point))
             .map(|(_, h)| *h);
         if button == MouseButton::Right {
+            if let (Some(Hit::ToolRow(i)), Some(d)) = (hit, self.old.desk.as_mut()) {
+                d.choose_row(i);
+            }
             if let Some(Hit::Select(z, i)) = hit {
                 self.focus(z)?;
                 self.select(z, i)?;
@@ -221,6 +255,16 @@ impl Deck<'_> {
             Some((hit, Instant::now()))
         };
         match hit {
+            Hit::Press(key) => self.handle(Event::Key(crossterm::event::KeyEvent::from(key))),
+            Hit::ToolRow(i) => {
+                if let Some(d) = &mut self.old.desk {
+                    d.choose_row(i);
+                    if double {
+                        self.old.desk_key(Key::Enter)?;
+                    }
+                }
+                Ok(())
+            }
             Hit::Act(a) => self.direct(a),
             Hit::Navigate(page) => self.navigate(page),
             Hit::Select(z, i) => {
@@ -256,6 +300,11 @@ impl Deck<'_> {
             return self.modal_event(event);
         }
         if !matches!(self.old.overlay, Overlay::None) {
+            if matches!(&self.old.overlay,Overlay::Sheet(s) if s.title==self.old.look.t("操作帮助","Help"))
+                && matches!(code, Some(Key::Char('a' | 'A')))
+            {
+                return self.direct(Action::About);
+            }
             self.old.overlay_event(event)?;
             if matches!(self.old.overlay, Overlay::None) {
                 self.refresh()?;
@@ -263,16 +312,17 @@ impl Deck<'_> {
             return Ok(());
         }
         if let Event::Mouse(e) = event {
-            if self.legacy || self.old.desk.is_some() {
-                if matches!(e.kind, Mouse::ScrollUp | Mouse::ScrollDown) {
-                    let key = if e.kind == Mouse::ScrollUp {
-                        Key::Up
-                    } else {
-                        Key::Down
-                    };
-                    self.old
-                        .handle(Event::Key(crossterm::event::KeyEvent::from(key)))?;
-                }
+            if self.legacy
+                && self.old.desk.is_none()
+                && matches!(e.kind, Mouse::ScrollUp | Mouse::ScrollDown)
+            {
+                let key = if e.kind == Mouse::ScrollUp {
+                    Key::Up
+                } else {
+                    Key::Down
+                };
+                self.old
+                    .handle(Event::Key(crossterm::event::KeyEvent::from(key)))?;
                 return Ok(());
             }
             return self.mouse(e);

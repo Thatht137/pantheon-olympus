@@ -404,3 +404,68 @@ fn suggestions_are_private_versioned_and_require_a_decision() -> Result<()> {
     assert!(root.join("001.md").is_file());
     Ok(())
 }
+
+#[test]
+fn project_names_are_separate_from_text_and_stop_at_revoked_children() -> Result<()> {
+    for child_first in [true, false] {
+        let (_temp, db, folder) = fixture()?;
+        db.execute("INSERT INTO settings VALUES('mode','local')", [])?;
+        let child = folder.join("模块");
+        let blocked = folder.join("私密");
+        fs::create_dir(&child)?;
+        fs::create_dir(&blocked)?;
+        fs::write(folder.join("目录.md"), "只在原件里")?;
+        fs::write(child.join("说明.txt"), "内部材料")?;
+        fs::write(blocked.join(".olympusignore"), "")?;
+        fs::write(blocked.join("不清点.txt"), "不清点")?;
+        let register = |p: &Path| crate::register_path(&db, p, None, true);
+        let (first, last) = if child_first {
+            (&child, &folder)
+        } else {
+            (&folder, &child)
+        };
+        let a = register(first)?;
+        assert_eq!(a["metadata"], true);
+        assert!(watch::enabled(&db)?);
+        refresh(&db, first)?;
+        let original = list(&db, "说明", 0, 10)?["rows"][0]["id"].as_i64().unwrap();
+        let b = register(last)?;
+        assert_eq!(b["metadata"], true);
+        refresh(&db, &folder)?;
+        refresh(&db, &child)?;
+        let names = list(&db, "", 0, 10)?;
+        assert_eq!(names["total"], 2);
+        assert_eq!(list(&db, "说明", 0, 10)?["rows"][0]["id"], original);
+        assert!(!db.prepare("SELECT 1 FROM files")?.exists([])?);
+        assert!(crate::workspace::find(&db, "只在原件里", false)?.is_empty());
+        let scan = crate::files::scan(&db, &AtomicBool::new(false), |_| {})?;
+        assert_eq!(scan["processed"], 2);
+        assert_eq!(crate::workspace::stats(&db)?[2], 2);
+        assert!(crate::workspace::find(&db, "只在原件里", false)?
+            .iter()
+            .any(|x| x["title"] == "目录.md"));
+        let sub = if child_first { a } else { b };
+        crate::files::remove_root(&db, sub["root_id"].as_str().unwrap())?;
+        refresh(&db, &folder)?;
+        assert_eq!(list(&db, "", 0, 20)?["total"], 1);
+        assert!(located_file(&db, original).is_err());
+        assert!(child.join("说明.txt").is_file());
+        watch::configure(&db, false)?;
+        assert!(!watch::enabled(&db)?);
+        crate::db::doctor(&db)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn project_watcher_does_not_take_over_an_independent_source() -> Result<()> {
+    let (_temp, db, folder) = fixture()?;
+    fs::write(folder.join("旧材料.txt"), "说明")?;
+    refresh(&db, &folder)?;
+    let p = crate::register_path(&db, &folder, None, true)?;
+    assert_eq!(p["metadata"], false);
+    assert!(!watch::enabled(&db)?);
+    crate::files::remove_root(&db, p["root_id"].as_str().unwrap())?;
+    assert_eq!(list(&db, "", 0, 10)?["total"], 1);
+    Ok(())
+}

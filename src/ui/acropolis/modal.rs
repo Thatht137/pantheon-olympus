@@ -18,14 +18,51 @@ impl Prompt {
     }
 }
 
-fn filtered(items: &[(String, Action)], query: &str) -> Vec<usize> {
+fn terms(a: Action) -> &'static str {
+    match a {
+        Action::Page(p) | Action::Lens(p) => p.name(Look::new(false, false)),
+        Action::Note => "速记 quick note capture",
+        Action::Prompt(Prompt::Query) => "全库查找 搜索 search workspace find",
+        Action::Prompt(Prompt::Next) => "记录停点 next step",
+        Action::Prompt(Prompt::Goal) => "编辑目标 set goal",
+        Action::Prompt(Prompt::Keyword) => "同义词 synonym",
+        Action::Resume => "恢复上次工作 继续 resume work",
+        Action::Back => "返回上一个对象 back previous",
+        Action::Choose => "切换工作区 switch workspace",
+        Action::Register => "登记项目 register project",
+        Action::Access => "交接 mcp handoff",
+        Action::Startup => "设为下次入口 start here",
+        Action::Pin => "置顶 toggle pin",
+        Action::Changes => "自上次以来 since last visit",
+        Action::Help => "帮助 快捷键 shortcuts",
+        Action::Settings => "设置 settings",
+        Action::Home => "返回总览 overview",
+        Action::Legacy => "档案命令 archive commands",
+        Action::About => "关于 about",
+        _ => "",
+    }
+}
+
+fn filtered(
+    items: &[(String, Action)],
+    query: &str,
+    synonyms: &std::collections::HashMap<String, String>,
+) -> Vec<usize> {
+    if query.is_empty() {
+        return (0..items.len()).collect();
+    }
     let words = query.to_lowercase();
     items
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
-            let name = format!("{} {:?}", entry.0, entry.1).to_lowercase();
-            words.split_whitespace().all(|word| name.contains(word))
+            let name = format!("{} {:?} {}", entry.0, entry.1, terms(entry.1)).to_lowercase();
+            words.split_whitespace().all(|word| {
+                name.contains(word)
+                    || synonyms
+                        .get(word)
+                        .is_some_and(|v| !v.is_empty() && name.contains(v))
+            })
         })
         .map(|(n, _)| n)
         .collect()
@@ -84,7 +121,14 @@ impl Deck<'_> {
                 "F2  视角    F3  主题    F4  工具",
                 "F2  View    F3  Theme    F4  Tools",
             ),
-            l.t("F5  文件    F6  最近更新", "F5  Files    F6  Recent"),
+            l.t(
+                "F5  文件    F6  自上次以来",
+                "F5  Files    F6  Since last visit",
+            ),
+            l.t(
+                "F6   r  合并更新    a  历史    m  标记    g  交接",
+                "F6   r  Merge    a  History    m  Mark    g  Handoff",
+            ),
             l.t(
                 "o  定位    O  打开    f  原件",
                 "o  Locate    O  Open    f  Files",
@@ -106,6 +150,7 @@ impl Deck<'_> {
                 "c  OCR    v  Text    i  Ask    I  Model    g  Review",
             ),
             l.t("/  查找    q  退出", "/  Search    q  Quit"),
+            l.t("A  关于", "A  About"),
         ];
         match self.view.page {
             Page::Research => lines.insert(
@@ -176,7 +221,10 @@ impl Deck<'_> {
         }
         self.old.sheet(
             l.t("操作帮助", "Help"),
-            lines.into_iter().map(String::from).collect(),
+            lines
+                .into_iter()
+                .map(|line| super::super::shortcuts().label(line))
+                .collect(),
             None,
             None,
         );
@@ -238,11 +286,12 @@ impl Deck<'_> {
         let l = self.old.look;
         let mut items = vec![
             (
-                l.t("Ctrl+K   全库查找", "Ctrl+K   Search workspace").into(),
+                super::super::shortcuts()
+                    .label(l.t("Ctrl+K   全库查找", "Ctrl+K   Search workspace")),
                 Action::Prompt(Prompt::Query),
             ),
             (
-                l.t("Ctrl+N   速记", "Ctrl+N   Quick note").into(),
+                super::super::shortcuts().label(l.t("Ctrl+N   速记", "Ctrl+N   Quick note")),
                 Action::Note,
             ),
             (l.t("返回总览", "Home").into(), Action::Home),
@@ -284,10 +333,38 @@ impl Deck<'_> {
                 l.t("清除工作历史", "Clear history").into(),
                 Action::ClearHistory,
             ),
+            (l.t("切换工作区", "Switch workspace").into(), Action::Choose),
             (l.t("设置", "Settings").into(), Action::Settings),
+            (l.t("关于", "About").into(), Action::About),
             (l.t("快捷键", "Shortcuts").into(), Action::Help),
             (l.t("档案命令", "Archive commands").into(), Action::Legacy),
         ];
+        if let Some(d) = &self.old.desk {
+            use super::super::desk::Page as Tool;
+            items.truncate(2);
+            items.extend([
+                (
+                    l.t("搜索当前工具", "Search this tool").into(),
+                    Action::Tool(Key::Char('/')),
+                ),
+                (l.t("详情", "Details").into(), Action::Tool(Key::Enter)),
+                (l.t("刷新", "Refresh").into(), Action::Tool(Key::Char('r'))),
+                (l.t("返回", "Back").into(), Action::Tool(Key::Esc)),
+            ]);
+            if d.page == Tool::Files && !self.old.demo() {
+                for (name, key) in [
+                    (l.t("定位", "Locate"), 'o'),
+                    (l.t("切换范围", "Scope"), 'a'),
+                    (l.t("标记", "Mark"), 'm'),
+                    (l.t("交接", "Handoff"), 'g'),
+                ] {
+                    items.push((name.into(), Action::Tool(Key::Char(key))))
+                }
+            }
+            items.push((l.t("快捷键", "Shortcuts").into(), Action::Help));
+            self.menu(l.t("工具", "Tools"), items);
+            return;
+        }
         if self.current()["kind"] == "project" {
             items.insert(
                 2,
@@ -304,6 +381,20 @@ impl Deck<'_> {
                 ),
             );
             items.insert(4, (l.t("置顶或取消置顶", "Toggle pin").into(), Action::Pin));
+            if !self.old.demo() {
+                if self.current()["git_enabled"] == 1 {
+                    items.push((
+                        l.t("刷新 Git 状态", "Refresh Git status").into(),
+                        Action::RefreshGit,
+                    ));
+                    items.push((l.t("停止读取 Git", "Disable Git").into(), Action::Git));
+                } else {
+                    items.push((
+                        l.t("允许只读 Git 状态", "Allow read-only Git").into(),
+                        Action::Git,
+                    ));
+                }
+            }
         }
         if self.old.featured.is_some() {
             items.push((
@@ -311,8 +402,36 @@ impl Deck<'_> {
                 Action::Featured,
             ));
         }
+        if !self.old.demo() {
+            items.push((
+                l.t("F6   自上次以来", "F6   Since last visit").into(),
+                Action::Changes,
+            ));
+            items.push((
+                l.t("移除目录索引", "Remove directory index").into(),
+                Action::RemoveIndex,
+            ));
+        }
         for page in PAGES {
             items.push((page.name(l).into(), Action::Page(page)));
+        }
+        if self.view.page == Page::Search {
+            for (i, token) in self
+                .view
+                .query
+                .split_whitespace()
+                .enumerate()
+                .filter(|(_, s)| ws::condition(s))
+            {
+                items.push((
+                    format!("{}   {token}", l.t("移除条件", "Remove filter")),
+                    Action::DropFilter(Some(i)),
+                ));
+            }
+            items.push((
+                l.t("切换档案或文件", "Records or files").into(),
+                Action::FilterFiles,
+            ));
         }
         items.splice(0..0, self.archive_menu());
         items.splice(0..0, self.recall_menu());
@@ -334,6 +453,12 @@ impl Deck<'_> {
     }
 
     pub(super) fn anchor(&self) -> String {
+        if let Some(d) = &self.old.desk {
+            return d
+                .current()
+                .map(|r| field(r, "path").to_owned())
+                .unwrap_or_default();
+        }
         let row = self.doc().unwrap_or_else(|| self.current());
         let file = field(row, "path");
         if field(row, "kind") == "project" || file.is_empty() {
@@ -351,8 +476,17 @@ impl Deck<'_> {
         match prompt {
             Prompt::Note => {
                 let project = field(self.current(), "project");
+                let tool = self
+                    .old
+                    .desk
+                    .as_ref()
+                    .map(|d| d.record_id().unwrap_or_default());
                 let origin = if !source {
                     ""
+                } else if let Some(ref key) = tool {
+                    key
+                } else if self.legacy {
+                    self.old.id()
                 } else if project.is_empty() {
                     &id
                 } else {
@@ -375,8 +509,7 @@ impl Deck<'_> {
                 } else {
                     "goal"
                 };
-                ws::configure(db, &id, key, text)?;
-                ws::remember(db, &id, "project", &self.anchor(), "EDIT")?;
+                ws::project_setting(db, &id, key, text, Some(&self.anchor()))?;
                 self.refresh()?;
                 self.old.message = l.t("已保存", "Saved").into();
             }
@@ -411,8 +544,10 @@ impl Deck<'_> {
                 );
                 db.execute(
                     "INSERT OR REPLACE INTO keywords(word,synonym) VALUES(?,?)",
-                    [a.trim(), b.trim()],
+                    [&a.trim().to_ascii_lowercase(), b.trim()],
                 )?;
+                self.synonyms
+                    .insert(a.trim().to_ascii_lowercase(), b.trim().to_lowercase());
             }
         }
         Ok(())
@@ -425,6 +560,15 @@ impl Deck<'_> {
                 Kind::ScrollUp => Key::Up,
                 Kind::ScrollDown => Key::Down,
                 Kind::Down(MouseButton::Left) => {
+                    if let Some(which) = self
+                        .form_keys
+                        .iter()
+                        .position(|r| r.contains((e.column, e.row).into()))
+                    {
+                        return self.modal_event(Event::Key(KeyEvent::from(
+                            [Key::Enter, Key::Esc][which],
+                        )));
+                    }
                     let Some((_, index)) = self
                         .choices
                         .iter()
@@ -441,7 +585,7 @@ impl Deck<'_> {
                             *yes = *index == 1;
                             Key::Enter
                         }
-                        Some(Modal::Form { .. }) if *index == 1 => Key::Enter,
+                        Some(Modal::Form { .. }) => Key::Tab,
                         _ => Key::Esc,
                     }
                 }
@@ -503,7 +647,7 @@ impl Deck<'_> {
             Modal::Menu {
                 items, filter, pos, ..
             } => {
-                let matches = filtered(items, &filter.value);
+                let matches = filtered(items, &filter.value, &self.synonyms);
                 let last = matches.len().saturating_sub(1);
                 match k {
                     Some(Key::Esc) => {
@@ -587,7 +731,15 @@ impl Deck<'_> {
         let area = f.area();
         f.buffer_mut().set_style(area, l.shade());
         let source_hint = self.anchor();
-        let name = field(self.current(), "title").to_owned();
+        let name = if let Some(d) = &self.old.desk {
+            d.current()
+                .map(|r| field(r, "title").to_owned())
+                .unwrap_or_default()
+        } else if self.legacy {
+            field(&self.old.record, "title").to_owned()
+        } else {
+            field(self.current(), "title").to_owned()
+        };
         match self.modal.as_mut().unwrap() {
             Modal::Form {
                 prompt,
@@ -598,21 +750,39 @@ impl Deck<'_> {
                 editor.draw(f, r, 0, l);
                 let note = if !self.old.message.is_empty() {
                     self.old.message.clone()
-                } else if *prompt == Prompt::Note && *source {
-                    format!("{name}  {source_hint}")
+                } else if *prompt == Prompt::Note {
+                    if *source && !name.is_empty() {
+                        format!("{name}  {source_hint}")
+                    } else if !name.is_empty() {
+                        l.t("不带来源", "No source").into()
+                    } else {
+                        String::new()
+                    }
+                } else if matches!(prompt, Prompt::Filter | Prompt::Query)
+                    && self.view.page != Page::Home
+                {
+                    if *prompt == Prompt::Filter {
+                        l.t("切到全库", "Search workspace")
+                    } else {
+                        l.t("切到当前页", "Filter page")
+                    }
+                    .into()
                 } else {
                     String::new()
                 };
                 cell(f, r, 0, 2, r.width, &path(&note, r.width), l.soft());
-                let y = r.height.saturating_sub(1);
-                self.choices.push((part(r, 0, y, 12, 1), 1));
-                self.choices.push((part(r, 13, y, 12, 1), 0));
+                if !note.is_empty()
+                    && self.old.message.is_empty()
+                    && matches!(prompt, Prompt::Note | Prompt::Query | Prompt::Filter)
+                {
+                    self.choices.push((part(r, 0, 2, r.width, 1), 0));
+                }
                 let save = if matches!(prompt, Prompt::Query | Prompt::Filter) {
                     l.t("查找", "Find")
                 } else {
                     l.t("保存", "Save")
                 };
-                hints(
+                self.form_keys = hints(
                     f,
                     part(r, 0, r.height.saturating_sub(1), r.width, 1),
                     l,
@@ -626,7 +796,7 @@ impl Deck<'_> {
                 filter,
                 pos,
             } => {
-                let indices = filtered(items, &filter.value);
+                let indices = filtered(items, &filter.value, &self.synonyms);
                 let r = l.popup(f, area, title, 76, 21.min(items.len() as u16 + 5));
                 filter.draw(f, r, 0, l);
                 let n = r.height.saturating_sub(2) as usize;
@@ -647,7 +817,7 @@ impl Deck<'_> {
                         if i == *pos { l.selected() } else { l.panel() },
                     );
                 }
-                hints(
+                self.form_keys = hints(
                     f,
                     part(r, 0, r.height.saturating_sub(1), r.width, 1),
                     l,

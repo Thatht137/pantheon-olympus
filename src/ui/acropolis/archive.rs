@@ -28,6 +28,7 @@ pub(super) enum Op {
     ConfirmLink,
     Extract,
     Text,
+    ClearText,
     Present,
     Feature,
     Collect,

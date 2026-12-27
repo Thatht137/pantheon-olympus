@@ -158,7 +158,7 @@ impl Deck<'_> {
             self.old.message = self.old.look.t("此项没有该视角", "No such view").into();
             return Ok(());
         }
-        if next.page == Page::Research && !next.rows.is_empty() {
+        if next.page == Page::Research && !id.is_empty() && !next.rows.is_empty() {
             ws::remember(
                 db,
                 field(&next.rows[next.pos], "id"),

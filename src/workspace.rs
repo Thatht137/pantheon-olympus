@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 mod search;
-pub use search::find;
+pub use search::{condition, find, unindexed, without_filter};
 
 pub fn device() -> String {
     let host = std::env::var("COMPUTERNAME")
@@ -112,6 +112,35 @@ pub fn last(db: &Connection) -> Result<Option<String>> {
         .optional()?)
 }
 
+pub fn skip_stop(db: &Connection, id: &str, path: &str) -> Result<()> {
+    ensure!(!db::is_demo(db), "演示只读");
+    let tx = db.unchecked_transaction()?;
+    let machine = device();
+    if tx
+        .prepare("SELECT 1 FROM records WHERE id=?")?
+        .exists([id])?
+    {
+        ensure!(
+            tx.execute(
+                "UPDATE work_context SET anchor='' WHERE device=? AND object_id=? AND anchor=?",
+                params![machine, id, path]
+            )? == 1,
+            "停点已变化"
+        );
+    } else {
+        tx.execute(
+            "DELETE FROM work_context WHERE device=? AND object_id=?",
+            params![machine, id],
+        )?;
+        tx.execute(
+            "DELETE FROM settings WHERE key='start_object' AND value=?",
+            [id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn projects(db: &Connection, all: bool) -> Result<Vec<Value>> {
     let mut items=rows(db,"SELECT r.id,r.title,r.kind,r.status,r.summary,r.number,r.version,
          COALESCE((SELECT path FROM project_devices d WHERE d.project=r.id AND d.device=?1),
@@ -142,12 +171,21 @@ pub fn projects(db: &Connection, all: bool) -> Result<Vec<Value>> {
 }
 
 pub fn events(db: &Connection) -> Result<Vec<Value>> {
-    let mut out=rows(db,"SELECT a.seq,a.object_id AS id,a.label AS title,a.source,a.happened AS touched,a.target AS anchor
-        FROM activities a WHERE a.undone=0 ORDER BY a.seq DESC LIMIT 64",[])?;
+    let mut out=rows(db,"SELECT a.seq,a.object_id AS id,a.label AS title,a.source,a.happened AS touched,a.target AS anchor,r.kind
+        FROM activities a LEFT JOIN records r ON r.id=a.object_id WHERE a.undone=0 ORDER BY a.seq DESC LIMIT 64",[])?;
     if out.is_empty() {
         out=rows(db,"SELECT r.id,r.title,e.kind AS source,e.date_value AS date FROM events e
             JOIN records r ON e.record_id=r.id WHERE e.date_value IS NOT NULL AND r.status!='archived'
             ORDER BY e.date_value DESC,e.rowid DESC LIMIT 24",[])?;
+    }
+    if out.is_empty() {
+        out = rows(
+            db,
+            "SELECT id,title,'ADD' AS source,cast(strftime('%s',created_at) AS INTEGER) AS touched
+            FROM records WHERE status!='archived' AND kind NOT IN ('file','plan')
+            ORDER BY created_at DESC,rowid DESC LIMIT 6",
+            [],
+        )?;
     }
     let mut alerts=crate::memory::clues(db,None)?.into_iter().take(4).map(|v|{
         json!({"id":v["question"],"title":v["title"],"source":"REVISIT","anchor":v["assessment"],"touched":v["created"],"research":1,"clue":v["id"]})
@@ -164,25 +202,43 @@ pub fn events(db: &Connection) -> Result<Vec<Value>> {
 
 pub fn stats(db: &Connection) -> Result<[usize; 5]> {
     Ok(db.query_row("SELECT count(*),coalesce(sum(kind IN ('experiment','study','discovery')),0),
-        (SELECT coalesce(sum(files),0) FROM inventory_sources)+(SELECT count(*) FROM files),
+        (SELECT coalesce(sum(files),0) FROM inventory_sources)+(SELECT count(*) FROM locations l JOIN roots r ON l.root_id=r.id
+          WHERE l.state!='changed' AND NOT EXISTS(SELECT 1 FROM inventory_sources s WHERE s.path=r.path AND s.revision>0)),
         (SELECT count(*) FROM certified_works),
         coalesce(sum(status='paused'),0) FROM records WHERE kind NOT IN ('file','plan') AND status!='archived'",
         [],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?]))?)
 }
 
-pub fn docs(db: &Connection, id: &str) -> Result<Vec<Value>> {
-    let mut docs=rows(db,"SELECT DISTINCT l.path,f.id AS file_id,l.state FROM roots r
-        JOIN locations l ON r.id=l.root_id JOIN files f ON f.id=l.file_id WHERE r.record_id=?1
-        UNION SELECT l.path,l.file_id,l.state FROM record_files q JOIN locations l ON q.file_id=l.file_id
-        WHERE q.record_id=?1 ORDER BY path LIMIT 2000",[id])?;
+pub fn docs(db: &Connection, id: &str, anchor: &str) -> Result<Vec<Value>> {
+    let mut docs=rows(db,"WITH available AS (
+        SELECT l.path,l.file_id,l.state FROM roots r JOIN locations l ON r.id=l.root_id WHERE r.record_id=?1
+        UNION SELECT l.path,l.file_id,l.state FROM record_files q JOIN locations l ON q.file_id=l.file_id WHERE q.record_id=?1
+    ), current AS (
+        SELECT * FROM available WHERE state!='changed' ORDER BY path=?2 DESC,path LIMIT 2000
+    ) SELECT * FROM current ORDER BY path",params![id,anchor])?;
     for row in &mut docs {
         row["title"] = json!(Path::new(row["path"].as_str().unwrap_or(""))
             .file_name()
             .and_then(|n| n.to_str()));
     }
-    let mut originals=rows(db,"SELECT i.id AS item_id,i.title,d.path AS folder,i.modified_ns FROM project_paths p
-        JOIN inventory_sources s ON s.path=p.path JOIN inventory_directories d ON d.source_id=s.id
-        JOIN inventory_items i ON i.directory_id=d.id WHERE p.record_id=?1 ORDER BY i.modified_ns DESC,i.id DESC LIMIT 150",[id])?;
+    // 允许从已清点的上级目录取回本项目文件，独立子项目除外。
+    let mut originals = rows(
+        db,
+        "WITH roots_for_project AS (
+        SELECT path FROM project_paths WHERE record_id=?1
+    ), nearby AS (
+        SELECT i.id AS item_id,i.title,d.path AS folder,i.modified_ns
+        FROM roots_for_project p JOIN inventory_directories d
+            ON d.path>=p.path AND d.path<p.path||char(1114111)
+            AND (d.path=p.path OR substr(d.path,1,length(p.path)+1)=p.path||?2)
+        JOIN inventory_items i ON i.directory_id=d.id
+        WHERE NOT EXISTS (SELECT 1 FROM project_paths q WHERE q.record_id!=?1
+            AND substr(q.path,1,length(p.path)+1)=p.path||?2
+            AND (d.path=q.path OR substr(d.path,1,length(q.path)+1)=q.path||?2))
+        ORDER BY (d.path||?2||i.title)=?3 DESC,i.modified_ns DESC,i.id DESC LIMIT 150
+    ) SELECT * FROM nearby ORDER BY modified_ns DESC,item_id DESC",
+        params![id, std::path::MAIN_SEPARATOR_STR, anchor],
+    )?;
     for row in &mut originals {
         row["path"] = json!(PathBuf::from(row["folder"].as_str().unwrap_or(""))
             .join(row["title"].as_str().unwrap_or("")));
@@ -209,6 +265,16 @@ pub fn project_folder(db: &Connection, id: &str) -> Result<PathBuf> {
 }
 
 pub fn configure(db: &Connection, id: &str, field: &str, value: &str) -> Result<()> {
+    project_setting(db, id, field, value, None)
+}
+
+pub fn project_setting(
+    db: &Connection,
+    id: &str,
+    field: &str,
+    value: &str,
+    anchor: Option<&str>,
+) -> Result<()> {
     ensure!(!db::is_demo(db), "演示只读");
     ensure!(
         matches!(field, "goal" | "next_step" | "pinned" | "git_enabled"),
@@ -228,6 +294,13 @@ pub fn configure(db: &Connection, id: &str, field: &str, value: &str) -> Result<
         &format!("UPDATE project_state SET {field}=? WHERE record_id=?"),
         [value, id],
     )?;
+    if let Some(path) = anchor {
+        let title: String =
+            tx.query_row("SELECT title FROM records WHERE id=?", [id], |r| r.get(0))?;
+        let action = if field == "goal" { "GOAL" } else { "NEXT" };
+        pin_context(&tx, id, &title, "project", path, action)?;
+        activity(&tx, action, id, &title, value)?;
+    }
     tx.commit()?;
     Ok(())
 }

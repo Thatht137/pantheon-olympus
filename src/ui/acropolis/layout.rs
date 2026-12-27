@@ -173,10 +173,18 @@ pub(super) fn elapsed(s: &Value, l: Look) -> String {
     }
 }
 
-pub(super) fn hints(f: &mut Frame, area: Rect, l: Look, pairs: &[(&str, &str)], note: &str) {
+pub(in crate::ui) fn hints(
+    f: &mut Frame,
+    area: Rect,
+    l: Look,
+    pairs: &[(&str, &str)],
+    note: &str,
+) -> [Rect; 2] {
+    let mut targets = [Rect::default(); 2];
     if area.is_empty() {
-        return;
+        return targets;
     }
+    f.render_widget(ratatui::widgets::Clear, area);
     fill(f, area, l.strip());
     let mut x = 1;
     let accent = l
@@ -187,12 +195,13 @@ pub(super) fn hints(f: &mut Frame, area: Rect, l: Look, pairs: &[(&str, &str)], 
         .strip()
         .fg(l.soft().fg.unwrap_or_default())
         .remove_modifier(Modifier::BOLD);
-    for (key, name) in pairs.iter().take(2) {
+    for (target, (key, name)) in targets.iter_mut().zip(pairs) {
         let k = key.width() as u16;
         let n = name.width() as u16;
         if x + k + n + 1 > area.width {
             break;
         }
+        *target = part(area, x - 1, 0, k + n + 3, 1);
         cell(f, area, x, 0, k, key, accent);
         cell(f, area, x + k + 1, 0, n, name, muted);
         x += k + n + 4;
@@ -209,6 +218,7 @@ pub(super) fn hints(f: &mut Frame, area: Rect, l: Look, pairs: &[(&str, &str)], 
             muted,
         );
     }
+    targets
 }
 
 impl Deck<'_> {
@@ -252,8 +262,11 @@ impl Deck<'_> {
         if h.width >= 90 {
             let jobs = self.control.runner.busy();
             let summary = format!("{}  {}", l.t("任务", "Tasks"), jobs);
+            let progress = self.old.job.as_ref().map(|j| j.label(l));
             let state = if jobs > 0 {
                 summary.as_str()
+            } else if let Some(label) = progress.as_deref() {
+                label
             } else if self
                 .old
                 .watch
@@ -288,6 +301,8 @@ impl Deck<'_> {
             &normal[1..]
         } else if self.view.zone == Zone::Nav {
             &nav
+        } else if self.view.page == Page::Search {
+            &detail
         } else if !self.view.query.is_empty() {
             &filtered
         } else if self.view.zone == Zone::Side || self.view.page == Page::Detail {
@@ -308,19 +323,15 @@ impl Deck<'_> {
                 anchor
             }
         };
-        hints(f, grid.bottom, l, pairs, &note);
-        if pairs == normal {
-            self.hit(
-                part(grid.bottom, 0, 0, 9, 1),
-                Hit::Act(Action::Prompt(if self.view.page == Page::Home {
-                    Prompt::Query
-                } else {
-                    Prompt::Filter
-                })),
-            );
-            self.hit(part(grid.bottom, 10, 0, 9, 1), Hit::Act(Action::Help));
-        } else if pairs == detail {
-            self.hit(part(grid.bottom, 0, 0, 11, 1), Hit::Act(Action::Back));
+        let rects = hints(f, grid.bottom, l, pairs, &note);
+        for (r, (name, _)) in rects.into_iter().zip(pairs) {
+            let key = match *name {
+                "Esc" => Key::Esc,
+                "Enter" => Key::Enter,
+                "/" => Key::Char('/'),
+                _ => Key::Char('?'),
+            };
+            self.hit(r, Hit::Press(key));
         }
     }
 

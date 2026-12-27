@@ -3,6 +3,7 @@ use super::{
     icons,
     paint::{fit, head, offset, safe, skip, Look},
     work::{array, field, App, Focus, Lens, Section},
+    Key,
 };
 use ratatui::{
     layout::Rect,
@@ -13,6 +14,73 @@ use ratatui::{
 };
 use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+#[derive(Clone, Copy)]
+enum Tap {
+    Menu(usize),
+    Confirm(bool),
+    Send(Key),
+}
+
+pub(super) struct Popup {
+    classic: bool,
+    inner: Rect,
+    controls: Vec<(Rect, Tap)>,
+}
+
+impl Popup {
+    pub fn new(classic: bool) -> Self {
+        Self {
+            classic,
+            inner: Rect::default(),
+            controls: vec![],
+        }
+    }
+    fn bar(&mut self, f: &mut Frame, l: Look, y: u16, pairs: &[(&str, &str)]) {
+        if self.classic {
+            return l.bar(f, self.inner, y, pairs);
+        }
+        let row = head(skip(self.inner, y), 1);
+        let targets = super::acropolis::overlay_hints(f, row, l, pairs, "");
+        for (r, (name, _)) in targets.into_iter().zip(pairs) {
+            let key = match *name {
+                "Enter" => Key::Enter,
+                "Esc" => Key::Esc,
+                "o" => Key::Char('o'),
+                "l" => Key::Char('l'),
+                _ => continue,
+            };
+            self.controls.push((r, Tap::Send(key)));
+        }
+    }
+    pub fn press(&self, mouse: crossterm::event::MouseEvent, overlay: &mut Overlay) -> Option<Key> {
+        use crossterm::event::{MouseButton, MouseEventKind as Kind};
+        let p = (mouse.column, mouse.row).into();
+        if self.classic || !self.inner.contains(p) {
+            return None;
+        }
+        match mouse.kind {
+            Kind::ScrollUp => Some(Key::Up),
+            Kind::ScrollDown => Some(Key::Down),
+            Kind::Down(MouseButton::Left) => {
+                let tap = self.controls.iter().find(|(r, _)| r.contains(p))?.1;
+                match (tap, overlay) {
+                    (Tap::Send(key), _) => Some(key),
+                    (Tap::Menu(i), Overlay::Menu(m)) => {
+                        m.pos = i;
+                        Some(Key::Enter)
+                    }
+                    (Tap::Confirm(ok), Overlay::Sheet(s)) if s.confirm.is_some() => {
+                        s.yes = ok;
+                        Some(Key::Enter)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
 
 pub(super) fn wrap(text: &str, width: u16) -> Vec<String> {
     if width == 0 {
@@ -932,11 +1000,12 @@ impl App<'_> {
         }
     }
 
-    fn render_menu(f: &mut Frame, area: Rect, l: Look, menu: &Menu) {
+    fn render_menu(f: &mut Frame, area: Rect, l: Look, menu: &Menu, popup: &mut Popup) {
         let matches = menu.matches();
         let top = if menu.filter.is_some() { 2 } else { 0 };
         let height = top + 4 + (menu.items.len().min(14) as u16);
         let inner = l.popup(f, area, &menu.title, 72, height);
+        popup.inner = inner;
         if let Some(editor) = &menu.filter {
             editor.draw(f, inner, 0, l);
         }
@@ -947,6 +1016,9 @@ impl App<'_> {
             l.text(f, list, 0, l.t("没有匹配项", "No matches"), l.soft());
         }
         for (i, &index) in matches.iter().skip(start).take(visible).enumerate() {
+            popup
+                .controls
+                .push((head(skip(list, i as u16), 1), Tap::Menu(start + i)));
             let active = start + i == menu.pos;
             let marker = if active { "▸" } else { " " };
             let text = format!(" {marker}  {}", menu.items[index].0);
@@ -958,9 +1030,9 @@ impl App<'_> {
                 if active { l.selected() } else { l.panel() },
             );
         }
-        l.bar(
+        popup.bar(
             f,
-            inner,
+            l,
             inner.height.saturating_sub(1),
             &[
                 ("Enter", l.t("选择", "Select")),
@@ -969,12 +1041,13 @@ impl App<'_> {
         );
     }
 
-    fn render_sheet(f: &mut Frame, area: Rect, l: Look, s: &mut Sheet) {
+    fn render_sheet(f: &mut Frame, area: Rect, l: Look, s: &mut Sheet, popup: &mut Popup) {
         let width = area.width.min(88).saturating_sub(4);
         let lines: Vec<_> = s.lines.iter().flat_map(|text| wrap(text, width)).collect();
         let footer = if s.confirm.is_some() { 2 } else { 1 };
         let height = (lines.len().min(20) as u16 + footer + 3).clamp(7, 24);
         let inner = l.popup(f, area, &s.title, 88, height);
+        popup.inner = inner;
         let n = inner.height.saturating_sub(footer);
         let max = lines
             .len()
@@ -994,35 +1067,64 @@ impl App<'_> {
             (usize::from(s.scroll) + usize::from(n)).min(lines.len()),
             lines.len()
         );
-        if s.confirm.is_some() {
+        if let Some(action) = &s.confirm {
+            use super::action::Confirm;
             let choose =
                 |label, active| Span::styled(label, if active { l.selected() } else { l.panel() });
+            let accept = if popup.classic {
+                l.t(" 确认 ", " Confirm ")
+            } else {
+                match action {
+                    Confirm::Register(_) => l.t(" 登记 ", " Register "),
+                    Confirm::Scan(_) => l.t(" 开始扫描 ", " Scan "),
+                    Confirm::ClearText(_) => l.t(" 清除正文 ", " Clear text "),
+                    Confirm::Remove(_) => l.t(" 移除索引 ", " Remove index "),
+                    Confirm::Move(_) => l.t(" 移动 ", " Move "),
+                    Confirm::Model(_) => l.t(" 发送到本机 ", " Send locally "),
+                    Confirm::Share(_) => l.t(" 允许一次 ", " Allow once "),
+                    _ => l.t(" 确认 ", " Confirm "),
+                }
+            };
+            let cancel = l.t(" 取消 ", " Cancel ");
+            let bar = head(skip(inner, n), 1);
+            let tap = |x: u16, t: &str| {
+                Rect::new(bar.x + x, bar.y, t.width() as u16, 1).intersection(bar)
+            };
+            popup.controls.push((tap(0, cancel), Tap::Confirm(false)));
+            let accept_rect = tap(cancel.width() as u16 + 3, accept);
+            if accept_rect.width == accept.width() as u16 {
+                popup.controls.push((accept_rect, Tap::Confirm(true)));
+            }
             let buttons = Line::from(vec![
-                choose(l.t(" 取消 ", " Cancel "), !s.yes),
+                choose(cancel, !s.yes),
                 Span::raw("   "),
-                choose(l.t(" 确认 ", " Confirm "), s.yes),
+                choose(accept, s.yes),
             ]);
             f.render_widget(Paragraph::new(buttons), head(skip(inner, n), 1));
-            l.bar(
-                f,
-                inner,
-                n + 1,
-                &[
-                    ("←→", l.t("选择", "Select")),
-                    ("Enter", l.t("提交", "Apply")),
-                ],
-            );
+            if popup.classic {
+                popup.bar(
+                    f,
+                    l,
+                    n + 1,
+                    &[
+                        ("←→", l.t("选择", "Select")),
+                        ("Enter", l.t("提交", "Apply")),
+                    ],
+                );
+            } else {
+                l.text(f, inner, n + 1, &count, l.soft());
+            }
         } else if s.locate {
-            l.bar(
+            popup.bar(
                 f,
-                inner,
+                l,
                 n,
                 &[("o", l.t("定位", "Locate")), ("Esc", l.t("返回", "Back"))],
             );
         } else if !s.links.is_empty() {
-            l.bar(
+            popup.bar(
                 f,
-                inner,
+                l,
                 n,
                 &[
                     ("l", l.t("引用档案", "Citations")),
@@ -1030,7 +1132,7 @@ impl App<'_> {
                 ],
             );
         } else {
-            l.bar(f, inner, n, &[("Esc", l.t("返回", "Back")), ("↑↓", &count)]);
+            popup.bar(f, l, n, &[("Esc", l.t("返回", "Back")), ("↑↓", &count)]);
         }
     }
 
@@ -1056,7 +1158,7 @@ impl App<'_> {
         };
         let body = skip(head(area, area.height - bottom), 1);
         let foot = skip(area, area.height - bottom);
-        if let Some(desk) = &self.desk {
+        if let Some(desk) = &mut self.desk {
             desk.draw(f, body, l);
         } else if area.width < 80 {
             match self.focus {
@@ -1111,6 +1213,8 @@ impl App<'_> {
     pub(super) fn draw_overlay(&mut self, f: &mut Frame, body: Rect, foot: Rect, inline: bool) {
         let l = self.look;
         let bottom = foot.height;
+        self.popup.controls.clear();
+        self.popup.inner = Rect::default();
         if !inline && !matches!(self.overlay, Overlay::None) {
             f.buffer_mut().set_style(body, l.shade());
         }
@@ -1121,8 +1225,8 @@ impl App<'_> {
                 }
                 self.footer(f, skip(foot, bottom - 1));
             }
-            Overlay::Menu(menu) => Self::render_menu(f, body, l, menu),
-            Overlay::Sheet(s) => Self::render_sheet(f, body, l, s),
+            Overlay::Menu(menu) => Self::render_menu(f, body, l, menu, &mut self.popup),
+            Overlay::Sheet(s) => Self::render_sheet(f, body, l, s, &mut self.popup),
             Overlay::Fun(i) => l.fun(f, body, *i),
             Overlay::Input {
                 title,
@@ -1144,9 +1248,10 @@ impl App<'_> {
                 {
                     l.text(f, inner, row as u16 + 2, line, l.soft());
                 }
-                l.bar(
+                self.popup.inner = inner;
+                self.popup.bar(
                     f,
-                    inner,
+                    l,
                     inner.height.saturating_sub(1),
                     &[
                         (

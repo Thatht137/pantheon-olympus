@@ -171,6 +171,9 @@ fn real_files_note_search_back_restart() {
     assert!(render(&mut next, 136, 31).contains("先测空载噪声"));
     press(&mut next, Key::Enter);
     assert_eq!(next.doc().unwrap()["title"], "03.txt");
+    press(&mut next, Key::Enter);
+    assert_eq!(next.current()["snippet"], "第3步");
+    assert_eq!(next.current()["next_step"], "先测空载噪声");
     assert_eq!(ws::find(&db, "双峰", false).unwrap().len(), 1);
     assert_eq!(fs::read_to_string(dir.join("03.txt")).unwrap(), "第3步");
 }
@@ -418,7 +421,7 @@ fn research_home_compare_draft_and_resume() -> Result<()> {
         press(&mut deck, Key::Char('b'));
         if mouse {
             render(&mut deck, 136, 31);
-            let r = deck.choices[0].0;
+            let r = deck.form_keys[0];
             click(&mut deck, r.x, r.y);
         } else {
             press(&mut deck, Key::Enter)
@@ -627,5 +630,451 @@ fn grouped_projects_use_explicit_status_and_keep_the_anchor() -> Result<()> {
     assert_eq!(deck.view.rows.len(), 6);
     assert!(ws::projects(&db, false)?.iter().all(|p| p["id"] != "proj3"));
     assert!(crate::tasks::history(&db)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn zero_results_keep_context_and_do_not_change_file_access() -> Result<()> {
+    let db = fixture(5);
+    let mut d = dashboard(&db);
+    shortcut(&mut d, 'k');
+    input(&mut d, "合成 type:award");
+    assert!(d.view.rows.is_empty());
+    assert!(render(&mut d, 80, 24).contains("去掉筛选条件"));
+    press(&mut d, Key::Enter);
+    assert_eq!(d.view.rows.len(), 5);
+    assert_eq!(d.view.query, "合成");
+    press(&mut d, Key::Esc);
+    assert_eq!(d.view.query, "合成 type:award");
+    click_hit(&mut d, Hit::Act(Action::Coverage));
+    assert!(matches!(d.old.overlay, Overlay::Sheet(_)));
+    press(&mut d, Key::Esc);
+    press(&mut d, Key::End);
+    press(&mut d, Key::Enter);
+    press(&mut d, Key::Enter);
+    assert_eq!(d.view.page, Page::Research);
+    assert_eq!(field(d.current(), "title"), "合成 type:award");
+    assert!(!db
+        .prepare("SELECT 1 FROM roots UNION ALL SELECT 1 FROM inventory_sources")?
+        .exists([])?);
+    Ok(())
+}
+
+#[test]
+fn palette_accepts_local_terms_and_both_languages() -> Result<()> {
+    let db = fixture(1);
+    db.execute("INSERT INTO keywords VALUES('灵感','速记')", [])?;
+    let mut d = dashboard(&db);
+    for query in ["灵感", "Quick note"] {
+        shortcut(&mut d, 'p');
+        input(&mut d, query);
+        assert!(matches!(
+            d.modal,
+            Some(Modal::Form {
+                prompt: Prompt::Note,
+                ..
+            })
+        ));
+        press(&mut d, Key::Esc);
+    }
+    shortcut(&mut d, 'p');
+    input(&mut d, "search workspace");
+    assert!(matches!(
+        d.modal,
+        Some(Modal::Form {
+            prompt: Prompt::Query,
+            ..
+        })
+    ));
+    press(&mut d, Key::Esc);
+    d.old.look = Look::new(false, true);
+    shortcut(&mut d, 'p');
+    input(&mut d, "图书馆");
+    assert_eq!(d.view.page, Page::Library);
+    Ok(())
+}
+
+#[test]
+fn mixed_search_aliases_unrecognized_filters_and_exact_file_names() -> Result<()> {
+    let db = fixture(2);
+    db.execute_batch(
+        "INSERT INTO aliases VALUES('proj0','B410');
+        INSERT INTO keywords VALUES('硅片','合成项目01');
+        INSERT INTO records(id,title,kind) VALUES('key','外部:Q7','note'),('a','国奖名册','note');",
+    )?;
+    assert_eq!(ws::find(&db, "硅片", false)?[0]["id"], "proj1");
+    assert_eq!(ws::find(&db, "合成 B410", false)?[0]["id"], "proj0");
+    assert_eq!(ws::find(&db, "国奖", false)?[0]["id"], "a");
+    let mut d = dashboard(&db);
+    d.find("外部:Q7".into(), false)?;
+    assert_eq!(d.id(), "key");
+    assert!(d.old.message.contains("按原文"));
+    assert_eq!(
+        ws::without_filter("a type:idea xx:y year:2025", Some(1)),
+        "a xx:y year:2025"
+    );
+    Ok(())
+}
+
+#[test]
+fn evidence_view_and_timeline_return_to_filtered_row_fifty() -> Result<()> {
+    let db = fixture(0);
+    for n in 0..85 {
+        let id = format!("work{n:03}");
+        db.execute(
+            "INSERT INTO records(id,title,kind) VALUES(?1,'样本 '||?1,'idea')",
+            [&id],
+        )?;
+        db.execute("INSERT INTO events(id,record_id,kind,date_value,precision) VALUES(?1,?1,'idea','2025','year')",[&id])?;
+        db.execute(
+            "INSERT INTO evidence(id,record_id,field,value,locator,review_state)
+            VALUES(?1,?1,'source','校对样本','通知 第 3 行','verified')",
+            [&id],
+        )?;
+    }
+    let mut d = dashboard(&db);
+    let query = "type:idea year:2025 样本";
+    shortcut(&mut d, 'k');
+    input(&mut d, query);
+    for _ in 0..49 {
+        press(&mut d, Key::Down);
+    }
+    let id = d.id().to_owned();
+    let before = render(&mut d, 112, 30);
+    let active = before.lines().position(|l| l.contains(&id)).unwrap();
+    press(&mut d, Key::Enter);
+    assert_eq!(d.view.page, Page::Detail);
+    assert!(render(&mut d, 112, 30).contains("第 3 行"));
+    for (n, page) in [(0, Page::Library), (2, Page::Timeline)] {
+        press(&mut d, Key::F(2));
+        for _ in 0..n {
+            press(&mut d, Key::Down);
+        }
+        press(&mut d, Key::Enter);
+        assert_eq!(d.view.page, page);
+        assert_eq!(d.id(), id);
+        press(&mut d, Key::Esc);
+        assert_eq!(d.view.page, Page::Detail);
+        assert_eq!(d.id(), id);
+    }
+    press(&mut d, Key::Esc);
+    assert_eq!(d.view.page, Page::Search);
+    assert_eq!(d.view.zone, Zone::Main);
+    assert_eq!(d.view.query, query);
+    assert!(!d.view.files_only);
+    assert_eq!(d.view.pos, 49);
+    assert_eq!(d.id(), id);
+    let after = render(&mut d, 112, 30);
+    assert_eq!(after.lines().position(|l| l.contains(&id)), Some(active));
+    snapshot("ui04-results-112x30", &after);
+    Ok(())
+}
+
+#[test]
+fn visiting_the_research_list_does_not_replace_a_stop() -> Result<()> {
+    let db = fixture(2);
+    db.execute(
+        "INSERT INTO records(id,title,kind) VALUES('q','示波器','question')",
+        [],
+    )?;
+    ws::remember(&db, "proj1", "project", "", "OPEN")?;
+    let mut d = dashboard(&db);
+    d.navigate(Page::Research)?;
+    assert_eq!(ws::last(&db)?.as_deref(), Some("proj1"));
+    Ok(())
+}
+
+fn click_word(d: &mut Deck<'_>, word: &str, w: u16, h: u16) {
+    let s = render(d, w, h);
+    let (y, x) = s
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.contains('─'))
+        .find_map(|(i, row)| row.find(word).map(|pos| (i, row[..pos].width())))
+        .unwrap_or_else(|| panic!("找不到 {word}"));
+    click(d, x as u16, y as u16);
+}
+
+#[test]
+fn dialog_mouse_uses_the_same_visible_controls_as_the_keyboard() -> Result<()> {
+    for (w, h) in [(80, 24), (136, 31)] {
+        let db = fixture(3);
+        let mut d = dashboard(&db);
+        click_word(&mut d, "查找", w, h);
+        d.handle(Event::Paste("合成项目02".into()))?;
+        click_word(&mut d, "查找 ", w, h);
+        assert_eq!(d.id(), "proj2");
+        click_word(&mut d, "返回", w, h);
+        assert_eq!(d.view.page, Page::Home);
+        press(&mut d, Key::Char('r'));
+        let form = render(&mut d, w, h);
+        assert!(!form.lines().last().unwrap().contains("查找"));
+        click_word(&mut d, "取消", w, h);
+        assert!(matches!(d.old.overlay, Overlay::None));
+        let root = tempfile::tempdir()?;
+        let assets = root.path().join("测试文件");
+        fs::create_dir(&assets)?;
+        let src = assets.join("原始.txt");
+        fs::write(&src, "保持原件")?;
+        crate::files::add_root(&db, &assets, None)?;
+        d.direct(Action::RemoveIndex)?;
+        click_word(&mut d, "测试文件", w, h);
+        click_word(&mut d, "取消", w, h);
+        assert!(db.prepare("SELECT 1 FROM roots")?.exists([])?);
+        d.direct(Action::RemoveIndex)?;
+        click_word(&mut d, "测试文件", w, h);
+        click_word(&mut d, " 移除索引 ", w, h);
+        assert!(!db.prepare("SELECT 1 FROM roots")?.exists([])?);
+        assert_eq!(fs::read_to_string(src)?, "保持原件");
+    }
+    Ok(())
+}
+
+#[test]
+fn file_desk_has_a_quiet_footer_and_captures_the_selected_path() -> Result<()> {
+    let db = fixture(3);
+    db.execute_batch(
+        "INSERT INTO inventory_sources(path) VALUES('fixture');
+        INSERT INTO inventory_directories(id,source_id,path) VALUES(1,1,'fixture');
+        INSERT INTO inventory_items(directory_id,title,size,modified_ns) VALUES
+        (1,'复测记录.txt',3,1200),(1,'基线.txt',4,1500);
+        INSERT INTO inventory_recent(item_id,change) VALUES(1,'added'),(2,'modified');",
+    )?;
+    let mut d = dashboard(&db);
+    press(&mut d, Key::F(6));
+    for (w, h) in SIZES {
+        let frame = render(&mut d, w, h);
+        assert_eq!(
+            frame
+                .lines()
+                .last()
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["/", "查找", "?", "帮助"]
+        );
+        snapshot(&format!("since-{w}x{h}"), &frame);
+    }
+    click_hit(&mut d, Hit::ToolRow(1));
+    let desk = d.old.desk.as_ref().unwrap();
+    assert_eq!(desk.position(), (1, 2));
+    let wanted = field(desk.current().unwrap(), "path").to_owned();
+    assert!(wanted.ends_with("复测记录.txt"));
+    shortcut(&mut d, 'n');
+    let frame = render(&mut d, 136, 31);
+    assert!(frame.contains("复测记录.txt"));
+    assert!(frame.lines().last().unwrap().trim().is_empty());
+    input(&mut d, "复测从这个位置继续");
+    let (id, anchor): (Option<String>, String) =
+        db.query_row("SELECT source_id,anchor FROM captures", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    assert_eq!(id, None);
+    assert_eq!(anchor, wanted);
+    assert_eq!(d.old.desk.as_ref().unwrap().position(), (1, 2));
+    click_hit(&mut d, Hit::Press(Key::Char('4')));
+    assert_eq!(
+        d.old.desk.as_ref().unwrap().page,
+        super::super::desk::Page::Revisit
+    );
+    Ok(())
+}
+
+#[test]
+fn git_snapshots_need_current_permission_and_device_path() -> Result<()> {
+    let db = fixture(2);
+    db.execute("INSERT INTO project_paths VALUES('proj0','fixture',1)", [])?;
+    let snap = json!({"updated_at":"2026-01-02T03:00:00Z","rows":[{"project_id":"proj0","path":"fixture","branch":"probe","state":"ready"}]});
+    monitor::remember_repositories(&db, &snap)?;
+    assert!(dashboard(&db).repository("proj0").is_null());
+    ws::configure(&db, "proj0", "git_enabled", "1")?;
+    monitor::remember_repositories(&db, &snap)?;
+    let d = dashboard(&db);
+    assert_eq!(d.repository("proj0")["branch"], "probe");
+    assert!(d.repository("proj1").is_null());
+    drop(d);
+    ws::configure(&db, "proj0", "git_enabled", "0")?;
+    monitor::remember_repositories(&db, &snap)?;
+    assert!(!db.prepare("SELECT 1 FROM git_snapshot")?.exists([])?);
+    assert!(
+        monitor::approved_repositories(&db, &AtomicBool::new(false))?["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn parent_inventory_resumes_old_documents_and_does_not_steal_focus() -> Result<()> {
+    let db = fixture(2);
+    let root = std::path::PathBuf::from("area");
+    let a = root.join("proj0");
+    let b = a.join("child");
+    let sibling = root.join("proj0-neighbor");
+    db.execute(
+        "INSERT INTO project_paths VALUES('proj0',?,0),('proj1',?,0)",
+        [a.to_str(), b.to_str()],
+    )?;
+    db.execute("INSERT INTO inventory_sources(path) VALUES('area')", [])?;
+    db.execute(
+        "INSERT INTO inventory_directories(id,source_id,path) VALUES (1,1,?),(2,1,?),(3,1,?)",
+        [a.to_str(), b.to_str(), sibling.to_str()],
+    )?;
+    for i in 0..184 {
+        db.execute(
+            "INSERT INTO inventory_items(directory_id,title,size,modified_ns) VALUES(1,?,1,?)",
+            rusqlite::params![format!("信号{i}.txt"), i],
+        )?;
+    }
+    db.execute_batch("INSERT INTO inventory_items(directory_id,title,size,modified_ns) VALUES(2,'子项目',1,2000),(3,'相邻项目',1,3000)")?;
+    let anchor = a.join("信号0.txt").to_string_lossy().to_string();
+    ws::remember(&db, "proj0", "project", &anchor, "OPEN")?;
+    let mut d = dashboard(&db);
+    press(&mut d, Key::Enter);
+    assert_eq!(d.view.docs.len(), 150);
+    assert!(d
+        .view
+        .docs
+        .iter()
+        .all(|r| field(r, "title").starts_with("信号")));
+    assert_eq!(d.doc().unwrap()["path"], anchor);
+    press(&mut d, Key::Home);
+    press(&mut d, Key::Down);
+    d.refresh()?;
+    assert_eq!(d.view.side, 1);
+    db.execute("DELETE FROM inventory_items WHERE title='信号0.txt'", [])?;
+    d.refresh()?;
+    press(&mut d, Key::Home);
+    press(&mut d, Key::Enter);
+    assert!(matches!(d.modal, Some(Modal::Menu { .. })));
+    press(&mut d, Key::Down);
+    press(&mut d, Key::Down);
+    press(&mut d, Key::Enter);
+    press(&mut d, Key::Enter);
+    assert_eq!(d.doc().unwrap()["title"], "信号183.txt");
+    assert_eq!(d.current()["anchor"], d.doc().unwrap()["path"]);
+    Ok(())
+}
+
+#[test]
+fn unlinked_resume_can_be_skipped_without_losing_other_history() -> Result<()> {
+    let db = fixture(1);
+    ws::remember(&db, "proj0", "project", "", "OPEN")?;
+    db.execute(
+        "INSERT INTO records(id,title,kind) VALUES('dropped','已撤回的材料','file')",
+        [],
+    )?;
+    ws::remember(&db, "dropped", "file", "fixture", "OPEN")?;
+    db.execute("DELETE FROM records WHERE id='dropped'", [])?;
+    let mut d = dashboard(&db);
+    assert_eq!(d.current()["title"], "已撤回的材料");
+    press(&mut d, Key::Enter);
+    assert!(matches!(d.modal, Some(Modal::Menu { .. })));
+    press(&mut d, Key::Down);
+    press(&mut d, Key::Down);
+    press(&mut d, Key::Enter);
+    assert_eq!(d.id(), "proj0");
+    assert_eq!(ws::last(&db)?.as_deref(), Some("proj0"));
+    Ok(())
+}
+
+#[test]
+fn empty_busy_and_conflicting_sources_stay_quiet() -> Result<()> {
+    let empty = fixture(0);
+    let mut first = dashboard(&empty);
+    let page = render(&mut first, 136, 31);
+    snapshot("empty-home", &page);
+    for action in ["登记第一个项目", "写一句想法", "打开演示"] {
+        assert!(page.contains(action));
+    }
+    let (db, _temp, record, _) = crate::materials::tests::file_batch()?;
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<400)
+        INSERT INTO suggestions(id,kind,title) SELECT 'draft:'||i,'reading','合成材料'||i FROM n;",
+    )?;
+    db.execute(
+        "INSERT INTO evidence(id,record_id,field,value,review_state)
+        VALUES('old-1',?1,'grade','二等奖','verified'),('old-2',?1,'grade','三等奖','verified')",
+        [&record],
+    )?;
+    let mut d = dashboard(&db);
+    for (w, h) in SIZES {
+        let page = render(&mut d, w, h);
+        for forbidden in [
+            "新发现",
+            "待整理",
+            "待复核",
+            "待核实",
+            "待审核",
+            "需确认",
+            "合成材料",
+        ] {
+            assert!(!page.contains(forbidden), "{forbidden}");
+        }
+        snapshot(&format!("busy-home-{w}x{h}"), &page);
+    }
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM certified_works", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM suggestions", [], |r| r
+            .get::<_, i64>(0))?,
+        400
+    );
+    d.navigate(Page::Review)?;
+    assert!(d.view.shelf.marks.is_empty());
+    snapshot("conflict-review", &render(&mut d, 136, 31));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM material_changes", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn activities_reopen_the_selected_document_and_keep_the_feed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("回声");
+    fs::create_dir(&dir)?;
+    let one = dir.join("01.txt");
+    let two = dir.join("02.txt");
+    fs::write(&one, "初测")?;
+    fs::write(&two, "复测")?;
+    let db = fixture(0);
+    let project = crate::register(&db, &dir)?;
+    let id = field(&project, "id");
+    files::scan(&db, &AtomicBool::new(false), |_| {})?;
+    for path in [&one, &two] {
+        ws::remember(&db, id, "project", path.to_str().unwrap(), "OPEN")?;
+    }
+    ws::project_setting(&db, id, "next_step", "复查读数", two.to_str())?;
+    let mut d = dashboard(&db);
+    let display = render(&mut d, 136, 31);
+    let feed = display.lines().skip(22).take(8).collect::<String>();
+    assert!(
+        feed.contains("复查读数")
+            && feed.contains("01.txt")
+            && !feed.contains(tmp.path().to_str().unwrap())
+    );
+    for _ in 0..2 {
+        press(&mut d, Key::Tab);
+    }
+    assert_eq!(d.view.zone, Zone::Feed);
+    press(&mut d, Key::Down);
+    press(&mut d, Key::Down);
+    press(&mut d, Key::Enter);
+    assert_eq!(d.doc().unwrap()["title"], "01.txt");
+    ws::remember(&db, id, "project", one.to_str().unwrap(), "OPEN")?;
+    d.refresh()?;
+    press(&mut d, Key::Esc);
+    assert_eq!(d.view.zone, Zone::Feed);
+    assert_eq!(d.events[d.view.feed]["anchor"], one.to_str().unwrap());
+    assert_eq!(d.events.len(), 3);
+    press(&mut d, Key::Tab);
+    assert_eq!(d.events.len(), 4);
     Ok(())
 }

@@ -20,6 +20,7 @@ use super::{
 };
 use crate::{catalog, db, files, monitor, workspace as ws};
 use anyhow::{ensure, Context, Result};
+pub(super) use layout::hints as overlay_hints;
 use layout::Grid;
 use ratatui::{layout::Rect, widgets::Block, Frame};
 use serde_json::{json, Value};
@@ -137,15 +138,28 @@ enum Action {
     Files,
     Access,
     Help,
+    About,
+    Choose,
+    Changes,
     Settings,
     Legacy,
     History,
     ClearHistory,
+    RemoveIndex,
+    RefreshGit,
+    Previous,
+    PickStop,
+    UseStop(usize),
+    SkipStop,
+    Tool(Key),
     ConfirmClear,
     Quit,
     Close,
     Reset,
     FilterFiles,
+    DropFilter(Option<usize>),
+    Coverage,
+    Question,
     Fold(usize),
 }
 
@@ -154,6 +168,8 @@ enum Hit {
     Navigate(Page),
     Select(Zone, usize),
     Act(Action),
+    Press(Key),
+    ToolRow(usize),
 }
 enum Modal {
     Form {
@@ -187,6 +203,7 @@ struct View {
     pos: usize,
     side: usize,
     feed: usize,
+    feed_rows: Vec<Value>,
     scroll: usize,
     query: String,
     rows: Vec<Value>,
@@ -207,6 +224,7 @@ impl View {
             pos: 0,
             side: 0,
             feed: 0,
+            feed_rows: vec![],
             scroll: 0,
             query: String::new(),
             rows,
@@ -261,6 +279,7 @@ struct Deck<'a> {
     stop: Arc<AtomicBool>,
     hits: Vec<(Rect, Hit)>,
     choices: Vec<(Rect, usize)>,
+    form_keys: [Rect; 2],
     last_click: Option<(Hit, Instant)>,
     modal: Option<Modal>,
     pending: Value,
@@ -268,9 +287,11 @@ struct Deck<'a> {
     legacy: bool,
     return_adapter: Option<usize>,
     parked: Option<super::desk::Desk>,
+    choose: bool,
     open_demo: bool,
     close: bool,
     last_note: String,
+    synonyms: std::collections::HashMap<String, String>,
     draft: String,
     lookup: Option<Lookup>,
     generation: u64,
@@ -301,11 +322,12 @@ impl<'a> Deck<'a> {
             nav: 0,
             events: ws::events(db)?,
             stats: ws::stats(db)?,
-            git: Value::Null,
+            git: monitor::cached_repositories(db)?,
             git_job: None,
             stop: Arc::default(),
             hits: vec![],
             choices: vec![],
+            form_keys: [Rect::default(); 2],
             last_click: None,
             modal: None,
             pending: Value::Null,
@@ -313,9 +335,16 @@ impl<'a> Deck<'a> {
             legacy: false,
             return_adapter: None,
             parked: None,
+            choose: false,
             open_demo: false,
             close: false,
             last_note: String::new(),
+            synonyms: db
+                .prepare("SELECT word,synonym FROM keywords")?
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get::<_, String>(1)?.to_lowercase()))
+                })?
+                .collect::<rusqlite::Result<_>>()?,
             draft: String::new(),
             lookup: None,
             generation: 0,
@@ -333,9 +362,17 @@ impl<'a> Deck<'a> {
         field(self.current(), "id")
     }
     fn repository(&self, id: &str) -> &Value {
+        let Some(project) = self
+            .view
+            .rows
+            .iter()
+            .find(|p| p["id"] == id && p["git_enabled"] == 1)
+        else {
+            return &Value::Null;
+        };
         array(&self.git, "rows")
             .iter()
-            .find(|r| field(r, "project_id") == id)
+            .find(|r| field(r, "project_id") == id && project["path"] == r["path"])
             .unwrap_or(&Value::Null)
     }
     fn git_refresh(&mut self) -> Result<()> {
@@ -374,6 +411,9 @@ impl<'a> Deck<'a> {
         if v.page.number() < PAGES.len() {
             self.nav = v.page.number();
         }
+        if self.view.zone == Zone::Feed {
+            self.view.feed_rows = std::mem::take(&mut self.events);
+        }
         self.stack.push(std::mem::replace(&mut self.view, v));
     }
     fn back(&mut self) -> Result<()> {
@@ -387,6 +427,9 @@ impl<'a> Deck<'a> {
         }
         if let Some(view) = self.stack.pop() {
             self.view = view;
+            if self.view.zone == Zone::Feed {
+                self.events = std::mem::take(&mut self.view.feed_rows);
+            }
             if self.return_adapter == Some(self.stack.len()) {
                 self.return_adapter = None;
                 self.old.desk = self.parked.take();
@@ -430,7 +473,7 @@ impl<'a> Deck<'a> {
             }
             self.view.keep(&id);
             if self.view.page == Page::Projects {
-                self.load_docs()?;
+                self.load_docs(false)?;
             }
         } else if archive::local(self.view.page) {
             self.reload_archive()?;
@@ -457,13 +500,14 @@ impl<'a> Deck<'a> {
             }
         }
         if self.git_job.as_ref().is_some_and(|t| t.is_finished()) {
-            self.git = self
+            let fresh = self
                 .git_job
                 .take()
                 .unwrap()
                 .join()
-                .unwrap_or_else(|_| Ok(Value::Null))
-                .unwrap_or_default();
+                .map_err(|_| anyhow::anyhow!("读取 Git 中断"))??;
+            monitor::remember_repositories(self.old.db, &fresh)?;
+            self.git = fresh;
             changed = true;
         }
         if self.modal.is_none()
@@ -487,6 +531,9 @@ impl<'a> Deck<'a> {
                 && matches!(self.old.overlay, Overlay::None)
             {
                 self.version = version;
+                if let Some(d) = &mut self.old.desk {
+                    d.arrivals(self.old.db)?;
+                }
                 self.refresh()?;
             }
             changed = true;
@@ -504,20 +551,29 @@ impl<'a> Deck<'a> {
     fn draw(&mut self, f: &mut Frame) {
         self.hits.clear();
         self.choices.clear();
+        self.form_keys = [Rect::default(); 2];
         let area = f.area();
         self.size = area;
         let l = self.old.look;
-        if self.modal.is_none() && (self.legacy || self.old.desk.is_some()) {
+        if self.legacy || self.old.desk.is_some() {
             self.old.draw(f);
             if matches!(self.old.overlay, Overlay::None) && area.height >= 3 {
                 let r = layout::part(area, 0, area.height - 1, area.width, 1);
-                layout::hints(
-                    f,
-                    r,
-                    l,
-                    &[("/", l.t("查找", "Find")), ("?", l.t("帮助", "Help"))],
-                    &self.old.message,
-                );
+                if self.modal.is_none() {
+                    let labels = [("/", l.t("查找", "Find")), ("?", l.t("帮助", "Help"))];
+                    let buttons = layout::hints(f, r, l, &labels, "");
+                    self.hit(buttons[0], Hit::Press(Key::Char('/')));
+                    self.hit(buttons[1], Hit::Press(Key::Char('?')));
+                    if let Some(d) = &self.old.desk {
+                        self.hits
+                            .extend(d.controls.iter().map(|(r, k)| (*r, Hit::Press(*k))));
+                        self.hits
+                            .extend(d.cells.iter().map(|(r, i)| (*r, Hit::ToolRow(*i))));
+                    }
+                } else {
+                    f.render_widget(ratatui::widgets::Clear, r);
+                    self.dialog(f);
+                }
             }
             return;
         }
@@ -544,7 +600,7 @@ impl<'a> Deck<'a> {
     }
 }
 
-pub(super) fn run(old: App<'_>, screen: &mut Screen) -> Result<()> {
+pub(super) fn run(old: App<'_>, screen: &mut Screen) -> Result<Option<Look>> {
     let mut deck = Deck::new(old)?;
     let mut redraw = true;
     loop {
@@ -578,9 +634,12 @@ pub(super) fn run(old: App<'_>, screen: &mut Screen) -> Result<()> {
         if deck.open_demo {
             deck.open_demo = false;
             let demo = db::open("demo", true)?;
-            run(App::new(&demo, "demo", deck.old.look)?, screen)?;
+            let app = App::new(&demo, "demo", deck.old.look)?;
+            if let Some(look) = run(app, screen)? {
+                return Ok(Some(look));
+            }
         }
         redraw = true;
     }
-    Ok(())
+    Ok(deck.choose.then_some(deck.old.look))
 }

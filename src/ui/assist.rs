@@ -170,10 +170,7 @@ impl App<'_> {
                 let mut seen = std::collections::HashSet::new();
                 for file in array(&self.record, "files") {
                     let key = field(file, "id");
-                    if file["extraction_state"] != "indexed"
-                        || (clear && !file["method"].is_string())
-                        || !seen.insert(key)
-                    {
+                    if file["extraction_state"] != "indexed" || !seen.insert(key) {
                         continue;
                     }
                     let path = field(file, "path");
@@ -197,18 +194,24 @@ impl App<'_> {
                     .unwrap_or_default();
                 let mut lines = vec![path.into()];
                 if clear {
-                    ensure!(doc["method"] != "index", "仅限识别索引");
                     lines.push(format!(
                         "{}  {}",
                         l.t("关联档案", "Linked records"),
                         doc["linked_records"]
                     ));
-                    lines.push(
-                        l.t("原件和备份保留", "Originals and backups retained")
-                            .into(),
-                    );
+                    lines.push(format!(
+                        "{}  {}    {}  {}    {}  {}",
+                        l.t("撤回正文交接", "Revoke text grants"),
+                        doc["handoffs"],
+                        l.t("移除重访线索", "Remove clues"),
+                        doc["clues"],
+                        l.t("移除材料建议", "Remove proposals"),
+                        doc["groups"]
+                    ));
+                    lines.push(l.t("所有副本共用这份正文。保留人工摘要、已确认字段、原件和备份。",
+                        "Clears shared text for every copy. Keeps manual summaries, accepted facts, originals and backups.").into());
                     self.sheet(
-                        l.t("清除识别索引", "Clear extracted text"),
+                        l.t("清除正文缓存", "Clear text cache"),
                         lines,
                         Some(Confirm::ClearText(doc)),
                         None,

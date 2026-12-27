@@ -1,6 +1,34 @@
 use super::*;
 
 impl Deck<'_> {
+    pub(super) fn empty_search(&self) -> Vec<(&'static str, Action)> {
+        let l = self.old.look;
+        let mut options = vec![];
+        if self.view.query.split_whitespace().any(ws::condition) {
+            options.push((
+                l.t("去掉筛选条件", "Remove filters"),
+                Action::DropFilter(None),
+            ));
+        }
+        options.push((
+            l.t("修改检索词", "Edit query"),
+            Action::Prompt(Prompt::Query),
+        ));
+        options.push((
+            if self.view.files_only {
+                l.t("查找全部档案", "Search all records")
+            } else {
+                l.t("查找文件和路径", "Search file names and paths")
+            },
+            Action::FilterFiles,
+        ));
+        options.push((l.t("查看索引范围", "Index coverage"), Action::Coverage));
+        if !self.old.demo() {
+            options.push((l.t("存为研究问题", "Save a question"), Action::Question))
+        }
+        options
+    }
+
     pub(super) fn direct(&mut self, a: Action) -> Result<()> {
         let db = self.old.db;
         let id = self.id().to_owned();
@@ -29,12 +57,27 @@ impl Deck<'_> {
             Action::Demo => {
                 ensure!(!self.old.demo(), "当前是演示工作区");
                 ensure!(self.control.runner.busy() == 0, "请先停止本窗口的任务");
+                ensure!(
+                    !self.old.busy() && self.draft.is_empty(),
+                    "请先处理后台任务和草稿"
+                );
                 self.open_demo = true;
             }
             Action::Featured => self.legacy_page(Section::Highlights)?,
             Action::Settings => self.legacy_page(Section::Settings)?,
             Action::Access => self.bridge(Command::Handoff)?,
             Action::Help => self.help(),
+            Action::About => self.old.command(Command::About)?,
+            Action::Choose => {
+                ensure!(
+                    self.control.runner.busy() == 0 && !self.old.busy(),
+                    "请先结束当前任务"
+                );
+                ensure!(self.draft.is_empty(), "请先处理速记草稿");
+                self.choose = true;
+                self.close = true;
+            }
+            Action::Changes => self.old.open_recent()?,
             Action::Legacy => self.bridge(Command::Palette)?,
             Action::Home => self.navigate(Page::Home)?,
             Action::Back => self.back()?,
@@ -43,6 +86,37 @@ impl Deck<'_> {
                 self.enter()?;
             }
             Action::FilterFiles => self.find(self.view.query.clone(), !self.view.files_only)?,
+            Action::DropFilter(skip) => {
+                let q = ws::without_filter(&self.view.query, skip);
+                if q.is_empty() {
+                    self.modal = Some(Modal::Form {
+                        prompt: Prompt::Query,
+                        editor: Editor::default(),
+                        source: false,
+                    });
+                } else {
+                    self.find(q, self.view.files_only)?;
+                }
+            }
+            Action::Coverage => {
+                let (files, names) = ws::unindexed(db)?;
+                self.old.sheet(
+                    l.t("索引范围", "Index coverage"),
+                    vec![
+                        format!("{}   {files}", l.t("未提取正文", "Files without text")),
+                        format!("{}   {names}", l.t("已清点文件名", "Names indexed")),
+                    ],
+                    None,
+                    None,
+                )
+            }
+            Action::Question => {
+                self.modal = Some(Modal::Form {
+                    prompt: Prompt::Recall(recall::Input::New),
+                    editor: Editor::new(&self.view.query),
+                    source: false,
+                });
+            }
             Action::UndoNote => {
                 ws::undo_note(db, &self.last_note)?;
                 self.last_note.clear();
@@ -78,6 +152,12 @@ impl Deck<'_> {
                 }
                 .into();
             }
+            Action::Tool(k) => {
+                if self.old.desk.is_some() {
+                    self.old.desk_key(k)?;
+                }
+            }
+            Action::RemoveIndex => self.bridge(Command::Remove)?,
             Action::ClearHistory => {
                 self.modal = Some(Modal::Confirm {
                     title: l.t("清除工作历史", "Clear work history").into(),
@@ -96,18 +176,98 @@ impl Deck<'_> {
             Action::ConfirmClear => {
                 ensure!(!self.old.demo(), "演示只读");
                 let tx = db.unchecked_transaction()?;
-                tx.execute_batch("DELETE FROM activities; DELETE FROM work_context; DELETE FROM settings WHERE key='start_object';")?;
+                tx.execute_batch("DELETE FROM activities; DELETE FROM work_context; DELETE FROM git_snapshot; DELETE FROM activity_reads; DELETE FROM settings WHERE key='start_object';")?;
                 tx.commit()?;
                 self.refresh()?;
             }
+            Action::Previous => {
+                self.old.sheet(
+                    l.t("上次位置", "Last location"),
+                    vec![
+                        field(self.current(), "title").to_owned(),
+                        field(self.current(), "anchor").to_owned(),
+                    ],
+                    None,
+                    None,
+                );
+            }
+            Action::PickStop => {
+                let rows = if self.current()["kind"] == "project" {
+                    self.view
+                        .docs
+                        .iter()
+                        .filter(|r| r["state"] != "missing")
+                        .cloned()
+                        .collect::<Vec<_>>()
+                } else {
+                    catalog::rows(db,"SELECT id,title,kind FROM records WHERE status!='archived' AND kind!='file'
+                        ORDER BY updated_at DESC,id LIMIT 300",[])?
+                };
+                ensure!(!rows.is_empty(), "没有可选的档案或项目文件");
+                let options = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let name = if r["path"].is_string() {
+                            field(r, "path")
+                        } else {
+                            field(r, "title")
+                        };
+                        (name.into(), Action::UseStop(i))
+                    })
+                    .collect();
+                self.pending = Value::Array(rows);
+                self.menu(l.t("重新指定入口", "New starting point"), options);
+            }
+            Action::UseStop(i) => {
+                let candidate = self.pending.get(i).context("请重新选择")?;
+                if self.current()["kind"] == "project" {
+                    ensure!(
+                        ws::preference(db, "history")?.as_deref() != Some("off"),
+                        "工作历史已暂停"
+                    );
+                    let path = field(candidate, "path");
+                    let refreshed = ws::docs(db, &id, path)?;
+                    ensure!(
+                        refreshed.iter().any(|r| r == candidate),
+                        "位置已变更，请重新选择"
+                    );
+                    ws::remember(db, &id, "project", path, "EDIT")?;
+                    self.refresh()?;
+                    self.load_docs(true)?;
+                } else {
+                    let to = field(candidate, "id");
+                    ensure!(
+                        db.prepare("SELECT 1 FROM records WHERE id=?")?
+                            .exists([to])?,
+                        "档案已变化，请重新选择"
+                    );
+                    ws::set(db, "start_object", to)?;
+                    self.navigate(Page::Home)?;
+                }
+                self.pending = Value::Null;
+            }
+            Action::SkipStop => {
+                ws::skip_stop(db, &id, field(self.current(), "anchor"))?;
+                self.navigate(Page::Home)?;
+            }
+            Action::RefreshGit => self.git_refresh()?,
             Action::Git => {
                 let enabled = self.current()["git_enabled"] == 1;
-                ws::project_folder(db, &id)?;
-                ws::configure(db, &id, "git_enabled", if enabled { "0" } else { "1" })?;
-                if enabled {
-                    self.git = Value::Null;
-                    self.git_job = None;
+                if !enabled {
+                    ws::project_folder(db, &id)?;
+                    ensure!(
+                        db.prepare("SELECT 1 FROM project_paths WHERE record_id=? AND is_git=1")?
+                            .exists([&id])?,
+                        "此项目没有登记 Git 仓库"
+                    );
                 }
+                ws::configure(db, &id, "git_enabled", if enabled { "0" } else { "1" })?;
+                if self.git_job.take().is_some() {
+                    self.stop.store(true, Ordering::Relaxed);
+                    self.stop = Arc::default();
+                }
+                self.git = monitor::cached_repositories(db)?;
                 self.git_refresh()?;
                 self.refresh()?;
             }
@@ -184,7 +344,7 @@ impl Deck<'_> {
             self.switch(v);
         }
         self.nav = 1;
-        self.load_docs()
+        self.load_docs(true)
     }
 
     pub(super) fn navigate(&mut self, page: Page) -> Result<()> {
@@ -230,7 +390,34 @@ impl Deck<'_> {
         Ok(())
     }
 
+    fn missing_stop(&mut self) {
+        let l = self.old.look;
+        let mut items = vec![(l.t("上次位置", "Last location").into(), Action::Previous)];
+        if self.current()["kind"] == "project" {
+            items.push((
+                l.t("打开项目目录", "Open project folder").into(),
+                Action::Folder,
+            ));
+        }
+        items.push((
+            l.t("重新指定入口", "Choose another starting point").into(),
+            Action::PickStop,
+        ));
+        items.push((
+            l.t("跳过这次停点", "Skip this stop").into(),
+            Action::SkipStop,
+        ));
+        self.menu(
+            l.t("上次位置不可用", "Previous location unavailable"),
+            items,
+        );
+    }
+
     pub(super) fn open_selected(&mut self) -> Result<()> {
+        if self.current()["kind"] == "missing" {
+            self.missing_stop();
+            return Ok(());
+        }
         let id = self.id().to_owned();
         if matches!(
             field(self.current(), "kind"),
@@ -302,6 +489,27 @@ impl Deck<'_> {
                     }
                     return Ok(());
                 }
+                if item["kind"] == "project" {
+                    let path = field(item, "anchor").to_owned();
+                    let file = matches!(field(item, "source"), "OPEN" | "EDIT") && !path.is_empty();
+                    self.project_page(&id)?;
+                    ensure!(self.id() == id, "项目已变化");
+                    if file {
+                        self.view.docs = ws::docs(self.old.db, &id, &path)?;
+                        if let Some(i) = self.view.docs.iter().position(|d| d["path"] == path) {
+                            self.view.side = project::BUTTONS + i;
+                        } else {
+                            self.old.sheet(
+                                self.old.look.t("上次位置", "Last location"),
+                                vec![path],
+                                None,
+                                None,
+                            );
+                            return Ok(());
+                        }
+                    }
+                    return ws::remember(self.old.db, &id, "project", "", "resume");
+                }
                 if item["source"] == "UNDO"
                     && !self
                         .old
@@ -314,6 +522,12 @@ impl Deck<'_> {
                 }
             }
             return self.detail(&id);
+        }
+        if self.view.page == Page::Search && self.view.rows.is_empty() {
+            if let Some((_, action)) = self.empty_search().get(self.view.pos) {
+                return self.direct(*action);
+            }
+            return Ok(());
         }
         if self.view.page == Page::Home && self.view.rows.is_empty() {
             return self
@@ -336,12 +550,7 @@ impl Deck<'_> {
                     } else if path.is_empty() {
                         self.detail(&id)
                     } else {
-                        self.old.sheet(
-                            self.old.look.t("上次位置", "Last location"),
-                            vec![path],
-                            None,
-                            None,
-                        );
+                        self.missing_stop();
                         Ok(())
                     }
                 }
@@ -370,9 +579,29 @@ impl Deck<'_> {
             return Ok(());
         };
         let path = field(&file, "path").to_owned();
+        if file["state"] == "missing" {
+            if self.current()["anchor"] == path {
+                self.missing_stop();
+            } else {
+                self.old.sheet(
+                    self.old.look.t("上次位置", "Last location"),
+                    vec![path],
+                    None,
+                    None,
+                );
+            }
+            return Ok(());
+        }
         file["project"] = json!(id);
         file["kind"] = json!("file");
-        file["id"] = json!(format!("item:{}", path));
+        file["id"] = if file["file_id"].is_string() {
+            file["file_id"].clone()
+        } else {
+            json!(format!("item:{}", file["item_id"]))
+        };
+        file["owner"] = self.current()["title"].clone();
+        file["next_step"] = self.current()["next_step"].clone();
+        let file = crate::materials::inspect(self.old.db, &file)?;
         ws::remember(self.old.db, &id, "project", &path, "OPEN")?;
         self.switch(View::new(Page::Detail, vec![file]));
         Ok(())
