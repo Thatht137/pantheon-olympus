@@ -52,6 +52,64 @@ fn directory(db: &Connection, root: &str, path: &str) -> Result<Vec<Value>> {
     Ok(list)
 }
 
+fn branches_matching(db: &Connection, root: &str, path: &str, q: &str) -> Result<Vec<Value>> {
+    if root == path
+        && db
+            .prepare("SELECT 1 FROM inventory_sources WHERE path=? AND kind='file'")?
+            .exists([root])?
+    {
+        let mut entries = directory(db, root, path)?;
+        entries.retain(|r| field(r, "title").to_lowercase().contains(&q.to_lowercase()));
+        return Ok(entries);
+    }
+    let sep = if path.contains('\\') { "\\" } else { "/" };
+    let prefix = format!("{}{sep}", path.trim_end_matches(['\\', '/']));
+    let docs=rows(db,"SELECT l.file_id AS id,l.file_id,l.path,l.state,l.last_seen,l.mtime_ns,f.extraction_state,f.size,'file' AS kind
+        FROM roots r JOIN locations l ON r.id=l.root_id JOIN files f ON f.id=l.file_id
+        WHERE r.path=?1 AND l.state!='changed' AND substr(l.path,1,length(?2))=?2
+        AND instr(lower(substr(l.path,length(?2)+1)),lower(?3)) ORDER BY l.state='available' DESC",
+        [root,&prefix,q])?;
+    let names = rows(
+        db,
+        "SELECT i.id AS item_id,'item:'||i.id AS id,i.title,i.size,d.path AS directory,
+        i.modified_ns AS mtime_ns,s.updated_at AS last_seen,'metadata' AS state,'file' AS kind
+        FROM inventory_directories d JOIN inventory_sources s ON d.source_id=s.id
+        JOIN inventory_items i ON i.directory_id=d.id WHERE s.path=?1
+        AND (d.path=?2 OR substr(d.path,1,length(?3))=?3 OR s.kind='file')
+        AND instr(lower(substr(d.path||?4||i.title,length(?3)+1)),lower(?5))",
+        [root, path, &prefix, sep, q],
+    )?;
+    let mut tree = std::collections::BTreeMap::new();
+    for mut row in docs.into_iter().chain(names) {
+        let file = if row["item_id"].is_number() {
+            PathBuf::from(field(&row, "directory")).join(field(&row, "title"))
+        } else {
+            PathBuf::from(field(&row, "path"))
+        };
+        let Ok(relative) = file.strip_prefix(path) else {
+            continue;
+        };
+        let mut node = PathBuf::from(path);
+        for (depth, name) in relative.iter().enumerate() {
+            node.push(name);
+            if node == file {
+                row["path"] = json!(file);
+                row["depth"] = json!(depth);
+                row["title"] = json!(name.to_string_lossy());
+                tree.entry(node.clone()).or_insert(row);
+                break;
+            }
+            tree.entry(node.clone()).or_insert_with(|| {
+                json!({
+                    "id":format!("dir:{}",node.display()),"title":name.to_string_lossy(),
+                    "path":node,"kind":"directory","depth":depth
+                })
+            });
+        }
+    }
+    Ok(tree.into_values().collect())
+}
+
 pub fn children(
     db: &Connection,
     mode: usize,
@@ -64,6 +122,9 @@ pub fn children(
         return Ok(vec![]);
     }
     let mut values = if mode == 0 {
+        if !q.is_empty() {
+            return branches_matching(db, root, path, q);
+        }
         directory(db, root, path)?
     } else {
         let filter=match mode{

@@ -1,11 +1,12 @@
 use super::{layout::*, *};
 
-pub(super) const BUTTONS: usize = 8;
+pub(super) const BUTTONS: usize = 6;
 
 #[derive(Default)]
 pub(super) struct Groups {
     pub(super) closed: [bool; 5],
     pub(super) counts: [usize; 5],
+    pub(super) cursors: std::collections::HashMap<String, (usize, String)>,
 }
 
 pub(super) fn name(l: Look, k: usize) -> &'static str {
@@ -42,18 +43,27 @@ impl View {
 impl Deck<'_> {
     pub(super) fn load_docs(&mut self, resume: bool) -> Result<()> {
         let last = if resume {
-            None
+            self.view
+                .groups
+                .cursors
+                .get(self.id())
+                .map(|(n, path)| (*n, path.clone()))
         } else {
-            self.doc().map(|r| field(r, "path").to_owned())
+            self.doc()
+                .map(|r| (self.view.side, field(r, "path").to_owned()))
         };
         let path = last
-            .as_deref()
+            .as_ref()
+            .map(|(_, path)| path.as_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| field(self.current(), "anchor"))
             .to_owned();
         self.view.docs = ws::docs(self.old.db, self.id(), &path)?;
         self.view.detail = catalog::neighbors(self.old.db, self.id())?;
         if resume || last.is_some() {
-            if let Some(i) = self.view.docs.iter().position(|d| d["path"] == path) {
+            if let Some((n, _)) = last.filter(|(n, _)| *n < BUTTONS) {
+                self.view.side = n;
+            } else if let Some(i) = self.view.docs.iter().position(|d| d["path"] == path) {
                 self.view.side = BUTTONS + i
             } else if resume || self.view.docs.is_empty() {
                 self.view.side = 0;
@@ -61,7 +71,7 @@ impl Deck<'_> {
                 self.view.side = self.view.side.min(BUTTONS + self.view.docs.len() - 1);
             }
         }
-        Ok(())
+        self.fetch_source()
     }
     pub(super) fn doc(&self) -> Option<&Value> {
         if self.view.page == Page::Projects {
@@ -132,7 +142,16 @@ impl Deck<'_> {
         }
         if !g.main.is_empty() {
             let row = self.current();
-            let title = field(row, "title").to_owned();
+            let mut title = field(row, "title").to_owned();
+            let count = self
+                .view
+                .docs
+                .iter()
+                .take_while(|d| d["favorite"].is_number())
+                .count();
+            if count > 0 {
+                title.push_str(&format!("    {} {count}", l.t("常用", "Pinned")));
+            }
             let r = l.box_in(
                 f,
                 g.main,
@@ -180,57 +199,111 @@ impl Deck<'_> {
             }
             let top = if r.height >= 9 { 4 } else { 2 };
             let actions = [
-                l.t("继续工作", "Continue"),
-                l.t("在编辑器打开", "Open editor"),
-                l.t("终端", "Terminal"),
-                l.t("打开目录", "Open folder"),
-                l.t("查看文件", "Files"),
-                l.t("本机任务", "Tasks"),
-                l.t("记录停点", "Next step"),
-                l.t("项目设置", "Project actions"),
+                (icons::COMPASS, l.t("继续", "Resume")),
+                (icons::SCROLL, l.t("编辑器", "Editor")),
+                (icons::LAPTOP, l.t("终端", "Terminal")),
+                (icons::DIVIDERS, l.t("文件", "Files")),
+                (icons::MONITOR, l.t("任务", "Tasks")),
+                (icons::GEAR, l.t("更多", "More")),
             ];
-            let count = BUTTONS + self.view.docs.len();
-            let limit = r.height.saturating_sub(top) as usize;
-            let start = offset(self.view.side, count, limit);
-            for (y, index) in (start..count).take(limit).enumerate() {
-                let y = y as u16 + top;
-                let active = index == self.view.side;
+            let mut x = 0;
+            let mut y = top;
+            let mut cells = Vec::new();
+            for (glyph, label) in actions {
+                let w = unicode_width::UnicodeWidthStr::width(label) as u16 + 4;
+                if x > 0 && x + w > r.width {
+                    x = 0;
+                    y += 1;
+                }
+                cells.push((part(r, x, y, w, 1), format!("{glyph} {label}")));
+                x += w + 1;
+            }
+            let first = y + 1;
+            let short = first >= r.height;
+            let selected = self.view.side;
+            if short && selected < BUTTONS {
+                let pick = &cells[selected].1;
+                cell(
+                    f,
+                    r,
+                    0,
+                    r.height.saturating_sub(1),
+                    r.width,
+                    pick,
+                    l.selected(),
+                );
+            } else if !short {
+                for (index, (rect, text)) in cells.iter().enumerate() {
+                    let style = if selected == index {
+                        l.selected()
+                    } else {
+                        l.ice()
+                    };
+                    line(f, *rect, 0, style);
+                    cell(f, *rect, 0, 0, rect.width, text, style);
+                    self.hit(*rect, Hit::Select(Zone::Main, index));
+                }
+            }
+            let first = if short {
+                if selected < BUTTONS {
+                    r.height
+                } else {
+                    r.height.saturating_sub(1)
+                }
+            } else {
+                first
+            };
+            let limit = r.height.saturating_sub(first) as usize;
+            let start = offset(
+                selected.saturating_sub(BUTTONS),
+                self.view.docs.len(),
+                limit.max(1),
+            );
+            for (y, index) in (start..self.view.docs.len()).take(limit).enumerate() {
+                let y = first + y as u16;
+                let file = &self.view.docs[index];
+                let active = selected == index + BUTTONS;
+                let pinned = file["favorite"].is_number();
+                let missing = file["state"] == "missing";
                 let style = if active {
                     l.selected()
-                } else if index < BUTTONS {
-                    l.ice()
+                } else if missing {
+                    l.soft()
                 } else {
                     l.panel()
                 };
-                let (icon, text) = if index < BUTTONS {
-                    (
-                        [
-                            icons::COMPASS,
-                            icons::SCROLL,
-                            icons::LAPTOP,
-                            icons::FOLDER,
-                            icons::DIVIDERS,
-                            icons::MONITOR,
-                            icons::NOTE,
-                            icons::GEAR,
-                        ][index],
-                        actions[index],
-                    )
-                } else {
-                    let file = &self.view.docs[index - BUTTONS];
-                    (
-                        icons::PAGE,
-                        file["short_path"]
-                            .as_str()
-                            .unwrap_or_else(|| field(file, "title")),
-                    )
-                };
+                let title = file["short_path"]
+                    .as_str()
+                    .unwrap_or_else(|| field(file, "title"));
                 if active {
                     line(f, r, y, style)
                 }
-                let label = path(text, r.width.saturating_sub(5));
-                cell(f, r, 1, y, r.width, &format!("{icon}  {label}"), style);
-                self.hit(part(r, 0, y, r.width, 1), Hit::Select(Zone::Main, index));
+                let suffix = if missing {
+                    l.t("失联", "Offline")
+                } else if file["path"] == self.current()["anchor"] {
+                    l.t("停点", "Last")
+                } else {
+                    ""
+                };
+                let width = if r.width >= 30 { r.width - 9 } else { r.width };
+                let title = path(title, width.saturating_sub(5));
+                let icon = if pinned { icons::CASE } else { icons::PAGE };
+                cell(f, r, 1, y, width, &format!("{icon}  {title}"), style);
+                if width < r.width {
+                    cell(
+                        f,
+                        r,
+                        width + 1,
+                        y,
+                        8,
+                        suffix,
+                        if active { style } else { l.soft() },
+                    );
+                }
+                self.hit(
+                    part(r, 0, y, r.width, 1),
+                    Hit::Select(Zone::Main, index + BUTTONS),
+                );
             }
         }
         if !g.detail.is_empty() {
@@ -240,18 +313,35 @@ impl Deck<'_> {
                 l.t("3 工作现场", "3 Context"),
                 self.view.zone == Zone::Side,
             );
+            if self.view.preview.from.is_some() {
+                self.draw_paths(f, side);
+                return;
+            }
             let row = self.current();
             let repo = self.repository(field(row, "id"));
             let mut lines = Vec::new();
             if let Some(file) = self.doc() {
-                lines.push(field(file, "title").to_owned());
-                lines.push(field(file, "path").to_owned());
+                lines.push(
+                    file["short_path"]
+                        .as_str()
+                        .unwrap_or_else(|| field(file, "title"))
+                        .to_owned(),
+                );
+                lines.extend(self.view.preview.data.lines.iter().cloned());
                 lines.push(String::new());
             }
             if !field(row, "anchor").is_empty()
                 && !self.doc().is_some_and(|d| d["path"] == row["anchor"])
             {
-                lines.push(field(row, "anchor").into());
+                let path = field(row, "anchor");
+                let text = self
+                    .view
+                    .docs
+                    .iter()
+                    .find(|d| d["path"] == path)
+                    .and_then(|d| d["short_path"].as_str().or_else(|| d["title"].as_str()))
+                    .unwrap_or(path);
+                lines.push(format!("{}    {text}", l.t("停点", "Last")));
             }
             if !field(row, "next_step").is_empty() && g.main.is_empty() {
                 lines.push(field(row, "next_step").into());
@@ -343,6 +433,9 @@ impl Deck<'_> {
             .iter()
             .flat_map(|s| wrap(s, r.width))
             .collect::<Vec<_>>();
+        Self::draw_wrapped(f, r, &lines, scroll, l)
+    }
+    fn draw_wrapped(f: &mut Frame, r: Rect, lines: &[String], scroll: usize, l: Look) -> usize {
         let top = scroll.min(lines.len().saturating_sub(r.height as usize));
         for (i, text) in lines.iter().skip(top).take(r.height as usize).enumerate() {
             cell(
@@ -456,7 +549,9 @@ impl Deck<'_> {
         let (body, sources) = (detail && row["kind"] == "file" && !field(row, "path").is_empty())
             .then(|| self.file_sections(row))
             .unzip();
-        let label = if self.view.files_only {
+        let label = if let Some(i) = self.view.stat {
+            layout::stat_name(l, i)
+        } else if self.view.files_only {
             l.t("文件", "Files")
         } else {
             self.view.page.name(l)
@@ -467,15 +562,28 @@ impl Deck<'_> {
             } else {
                 format!(
                     "2  {label}  {}/{}   {}",
-                    (self.view.pos + 1).min(self.view.rows.len()),
-                    self.view.rows.len(),
+                    self.view.start + (self.view.pos + 1).min(self.view.rows.len()),
+                    self.view
+                        .stat
+                        .map_or(self.view.rows.len(), |i| self.stats[i]),
                     self.view.query
                 )
             };
             let r = l.box_in(f, g.main, &title, self.view.zone == Zone::Main);
             if detail {
                 let content = body.unwrap_or_else(|| self.record_lines(self.current()));
-                self.view.body_scroll = self.text_rows(f, r, &content, self.view.body_scroll);
+                let reader = &mut self.view.reader;
+                self.view.body_scroll = if reader.body.is_empty() {
+                    self.text_rows(f, r, &content, self.view.body_scroll)
+                } else {
+                    if reader.width != r.width {
+                        reader.width = r.width;
+                        reader.lines = wrap(&content[0], r.width);
+                        reader.lines.push(String::new());
+                        reader.lines.extend(wrap(&reader.body, r.width));
+                    }
+                    Self::draw_wrapped(f, r, &reader.lines, self.view.body_scroll, l)
+                };
             } else {
                 let total = self.view.rows.len();
                 if total == 0 {
@@ -518,17 +626,24 @@ impl Deck<'_> {
                             field(row, "event_year"),
                         )
                     };
-                    let title = [kind, year, field(row, "title")]
+                    let name = field(row, "title");
+                    let year = if name.starts_with(year) { "" } else { year };
+                    let short_name = row["short_path"].as_str().unwrap_or(name);
+                    let title = [kind, year, short_name]
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                         .join("  ");
                     cell(f, r, 0, y, r.width, &title, style);
-                    let hint = ["evidence_hit", "snippet", "path", "summary"]
-                        .into_iter()
-                        .map(|k| field(row, k))
-                        .find(|s| !s.is_empty())
-                        .unwrap_or("");
+                    let hint = if row["case"] == 1 {
+                        field(row, "locator")
+                    } else {
+                        ["evidence_hit", "snippet", "path", "summary"]
+                            .into_iter()
+                            .map(|k| field(row, k))
+                            .find(|s| !s.is_empty())
+                            .unwrap_or("")
+                    };
                     cell(
                         f,
                         r,
@@ -537,7 +652,11 @@ impl Deck<'_> {
                         r.width,
                         &format!(
                             "{}   {}",
-                            field(row, "reason"),
+                            if row["case"] == 1 {
+                                ""
+                            } else {
+                                field(row, "reason")
+                            },
                             hint.split_whitespace().collect::<Vec<_>>().join(" ")
                         ),
                         l.soft(),
@@ -553,6 +672,14 @@ impl Deck<'_> {
                 l.t("3 来源", "3 Source"),
                 self.view.zone == Zone::Side,
             );
+            if self.view.preview.from.is_some() {
+                self.draw_paths(f, r);
+                return;
+            }
+            if !detail && !self.view.preview.data.lines.is_empty() {
+                self.draw_excerpt(f, r);
+                return;
+            }
             let value = if self.view.detail.is_null() {
                 self.current()
             } else {

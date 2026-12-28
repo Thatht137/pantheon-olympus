@@ -160,7 +160,8 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
                     UNION ALL SELECT record_id FROM evidence WHERE instr(lower(value),{param}) OR instr(lower(locator),{param})
                     UNION ALL SELECT a.record_id FROM locations l JOIN record_files a ON a.file_id=l.file_id
                               WHERE l.state!='changed' AND instr(lower(l.path),{param})
-                    UNION ALL SELECT a.record_id FROM files f JOIN record_files a ON a.file_id=f.id WHERE instr(lower(f.body),{param})
+                    UNION ALL SELECT a.record_id FROM files f JOIN record_files a ON a.file_id=f.id WHERE f.extraction_state='indexed' AND instr(lower(f.body),{param})
+                    AND EXISTS(SELECT 1 FROM locations l WHERE l.file_id=f.id AND l.state='available')
                     {date})")
                 };
                 if alternate {
@@ -198,7 +199,8 @@ pub fn find(db: &Connection, q: &str, files_only: bool) -> Result<Vec<Value>> {
           coalesce((SELECT substr(t.body,max(1,instr(lower(t.body),{p})-20),90) FROM attempts t
             WHERE t.question=r.id AND instr(lower(t.body),{p}) ORDER BY t.rowid DESC LIMIT 1),
            (SELECT substr(f.body,max(1,instr(lower(f.body),{p})-20),90) FROM files f
-               JOIN record_files a ON f.id=a.file_id WHERE a.record_id=r.id AND instr(lower(f.body),{p}) LIMIT 1)) AS snippet
+               JOIN record_files a ON f.id=a.file_id WHERE a.record_id=r.id AND f.extraction_state='indexed' AND instr(lower(f.body),{p})
+               AND EXISTS(SELECT 1 FROM locations l WHERE l.file_id=f.id AND l.state='available') LIMIT 1)) AS snippet
           FROM records r WHERE {}
           ORDER BY score,(SELECT count(*) FROM evidence e WHERE e.record_id=r.id AND e.review_state='verified') DESC,
           (SELECT max(touched) FROM work_context c WHERE c.object_id=r.id) DESC,r.id LIMIT 300",tests.join(" AND "));

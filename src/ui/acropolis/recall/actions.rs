@@ -53,7 +53,22 @@ impl Deck<'_> {
                 }
                 if !self.id().is_empty() {
                     ops.extend([
-                        ("添加关系", Form(Input::Seek)),
+                        (
+                            if v.recall.mentions.is_some() {
+                                "返回关系"
+                            } else {
+                                "提到这里"
+                            },
+                            Mentions,
+                        ),
+                        (
+                            "添加关系",
+                            if v.recall.mentions.is_some() {
+                                LinkMention
+                            } else {
+                                Form(Input::Seek)
+                            },
+                        ),
                         ("筛选关系", Relations),
                         ("查看原文", Inspect),
                         (
@@ -65,7 +80,7 @@ impl Deck<'_> {
                             Inferred,
                         ),
                     ]);
-                    if !v.docs.is_empty() {
+                    if !v.docs.is_empty() && v.recall.mentions.is_none() {
                         ops.push(("撤回关系", Remove));
                     }
                     if v.docs.len() > 8 {
@@ -138,7 +153,12 @@ impl Deck<'_> {
                 self.menu("选择节点", options);
             }
             Input::Verb => {
-                let (verb, basis) = value.split_once('/').unwrap_or((value, ""));
+                let quote = if self.pending["mention"].is_string() {
+                    field(&self.pending, "basis").to_string()
+                } else {
+                    String::new()
+                };
+                let (verb, basis) = value.split_once('/').unwrap_or((value, &quote));
                 ensure!(!verb.trim().is_empty(), "请写下关系");
                 self.pending["verb"] = json!(verb.trim());
                 self.pending["basis"] = json!(basis.trim());
@@ -281,7 +301,43 @@ impl Deck<'_> {
                 self.pending = self.pending[i].take();
                 self.form(Prompt::Recall(Input::Verb));
             }
+            Mentions => {
+                if id.is_empty() {
+                    return Ok(());
+                }
+                let current = v.side;
+                let next = if let Some(pos) = self.view.recall.mentions.take() {
+                    pos
+                } else {
+                    self.view.recall.mentions = Some(current);
+                    0
+                };
+                self.view.side = next;
+                self.view.scroll = 0;
+                self.view.zone = Zone::Main;
+                self.recall_detail()?;
+            }
+            LinkMention => {
+                let hit = v
+                    .docs
+                    .get(v.side)
+                    .filter(|d| d["mention"].is_string())
+                    .context("没有提及")?;
+                self.pending = hit.clone();
+                self.pending["quote"] = hit["basis"].clone();
+                self.form(Prompt::Recall(Input::Verb));
+            }
             Link => {
+                if self.pending["mention"].is_string() {
+                    ensure!(
+                        mem::mentions(db, &id)?
+                            .iter()
+                            .any(|d| d["id"] == self.pending["id"]
+                                && d["mention"] == self.pending["mention"]
+                                && d["basis"] == self.pending["quote"]),
+                        "提及已变化"
+                    );
+                }
                 mem::add_link(
                     db,
                     &id,
@@ -289,6 +345,7 @@ impl Deck<'_> {
                     field(&self.pending, "verb"),
                     field(&self.pending, "basis"),
                 )?;
+                self.view.recall.mentions = None;
                 self.view.recall.relation.clear();
                 self.refresh()?;
                 self.view.side = 0;
@@ -310,6 +367,7 @@ impl Deck<'_> {
             }
             Inferred => {
                 self.view.recall.suggested = !v.recall.suggested;
+                self.view.recall.mentions = None;
                 self.refresh()?;
             }
             Relations => {
@@ -335,6 +393,7 @@ impl Deck<'_> {
                 self.menu("关系", options);
             }
             Filter(i) => {
+                self.view.recall.mentions = None;
                 self.view.recall.relation = self.pending[i].as_str().unwrap_or_default().into();
                 self.view.side = 0;
                 self.refresh()?;

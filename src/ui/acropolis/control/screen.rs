@@ -175,6 +175,10 @@ impl Deck<'_> {
             return;
         }
         let logs = self.control.logs(self.id());
+        let id = self.id().to_owned();
+        if let Some(marks) = self.control.marks.get_mut(&id) {
+            marks.retain(|n| logs.first().is_some_and(|r| *n >= r.0))
+        }
         self.view.scroll = logs.len().saturating_sub(1);
         self.view.control.end = logs.last().map_or(0, |r| r.0);
         self.view.control.paused = Some(logs);
@@ -185,7 +189,7 @@ impl Deck<'_> {
             .paused
             .clone()
             .unwrap_or_else(|| self.control.logs(self.id()));
-        if !state.filter.is_empty() {
+        if !state.context && !state.filter.is_empty() {
             lines.retain(|(_, s)| s.to_lowercase().contains(&state.filter));
         }
         lines
@@ -266,6 +270,17 @@ impl Deck<'_> {
                 items.push(item(l.t("停止任务", "Stop task"), Op::Stop));
             }
         }
+        if run.is_some() && state.paused.is_some() {
+            for (text, op) in [
+                (l.t("下一错误", "Next error"), Op::Jump(Jump::Error)),
+                (l.t("下一警告", "Next warning"), Op::Jump(Jump::Warning)),
+                (l.t("书签", "Bookmark"), Op::Mark),
+                (l.t("上一处", "Previous"), Op::Jump(Jump::Previous)),
+                (l.t("下一处", "Next"), Op::Jump(Jump::Next)),
+            ] {
+                items.push(item(text, op));
+            }
+        }
         if self.control.quit {
             items.push(item(l.t("保留窗口", "Stay"), Op::CancelExit));
         }
@@ -286,10 +301,17 @@ impl Deck<'_> {
             Key::Char('/') if log && self.view.zone == Zone::Side => self.manage(Op::Find)?,
             Key::Char(' ') if log => self.manage(Op::Follow)?,
             Key::Char('y') if log => self.manage(Op::Copy)?,
-            Key::Esc if !self.view.control.filter.is_empty() => {
-                self.view.control.filter.clear();
-                self.view.scroll = 0;
+            Key::Char('b') if log && self.view.zone == Zone::Side => self.manage(Op::Mark)?,
+            Key::Char(c @ ('e' | 'w' | '[' | ']')) if log && self.view.zone == Zone::Side => {
+                let to = match c {
+                    'e' => Jump::Error,
+                    'w' => Jump::Warning,
+                    '[' => Jump::Previous,
+                    _ => Jump::Next,
+                };
+                self.manage(Op::Jump(to))?;
             }
+            Key::Esc if !self.view.control.filter.is_empty() => self.clear_log_filter(),
             Key::Char('z') if self.view.control.group == 2 => self.manage(Op::Reorder)?,
             Key::Char(
                 'o' | 'O' | 'f' | 'p' | 'm' | 'e' | 't' | 'a' | 'l' | 'c' | 'v' | 'u' | 'i' | 'I',
@@ -502,7 +524,25 @@ impl Deck<'_> {
                 l.panel()
             };
             line(f, r, y, style);
-            cell(f, r, 0, y, 7, &n.to_string(), l.soft());
+            let marked = self
+                .control
+                .marks
+                .get(self.id())
+                .is_some_and(|set| set.contains(n));
+            let number = if marked {
+                format!("▸{n}")
+            } else {
+                n.to_string()
+            };
+            cell(
+                f,
+                r,
+                0,
+                y,
+                7,
+                &number,
+                if marked { l.gold() } else { l.soft() },
+            );
             cell(f, r, 8, y, r.width, s, style);
             self.hit(part(r, 0, y, r.width, 1), Hit::Select(Zone::Side, i));
         }

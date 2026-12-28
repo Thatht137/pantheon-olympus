@@ -4,7 +4,7 @@
 <h1 align="center">Olympus</h1>
 <p align="center">
   <b>P.A.N.T.H.E.O.N.　/　Project 00</b><br>
-  个人项目与研究档案的离线工作台　<code>2.0.0-rc.5</code><br>
+  个人项目与研究档案的离线工作台　<code>2.0.0-rc.6</code><br>
   <sub>A local-first terminal workspace for projects, experiments and the files behind them.</sub>
 </p>
 <p align="center">
@@ -77,6 +77,17 @@ olympus --demo export "type:award" --format markdown
 **只想按文件名查找**，先用 `inventory add` 给指定目录建立轻量索引。需要正文检索时，再单独登记资料目录并扫描。
 
 **需要协助整理材料**，在文件页用 <kbd>m</kbd> 标记文件，按 <kbd>g</kbd> 预览要交接的内容。客户端返回的建议可逐项审核。详见 [MCP 接入与权限](docs/harness.md)。
+
+## 把常用文档放在一起
+
+在自己的工作区打开项目，按 ↓ 进入文档区。选中 `初测/步骤.md` 和 `复测/步骤.md`，分别按 <kbd>w</kbd>。它们会排到最前面，按 <kbd>[</kbd> 或 <kbd>]</kbd> 调整顺序。停点跟着实际打开的文档走。
+
+| 想做什么 | 操作 |
+| --- | --- |
+| 在两个项目间来回核对 | <kbd>h</kbd> 回到上一个项目的文档和阅读位置 |
+| 找到暂停的工作 | 在总览左栏选择「暂停」，或在 <kbd>Ctrl+P</kbd> 搜「工作区」 |
+| 核对出处 | 查找后看右栏命中行，<kbd>d</kbd> 展开路径，<kbd>o</kbd> 定位 |
+| 翻出提到某个想法的实验 | 在思想宫殿按 <kbd>w</kbd>，选中原句后按 <kbd>l</kbd> 建立关系 |
 
 ## 安装与使用
 

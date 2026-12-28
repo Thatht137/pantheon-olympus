@@ -174,7 +174,7 @@ impl Deck<'_> {
             let r = l.box_in(
                 f,
                 g.main,
-                l.t("2 图书馆", "2 Library"),
+                format!("{}  {}", l.t("2 图书馆", "2 Library"), self.view.query).trim_end(),
                 self.view.zone == Zone::Main,
             );
             let names = if l.en {
@@ -234,8 +234,18 @@ impl Deck<'_> {
                 };
                 let extra = state(l, value(row, "state", field(row, "kind")));
                 line(f, r, y, style);
-                cell(f, r, 0, y, 3, glyph, style);
-                cell(f, r, 3, y, r.width.saturating_sub(15), title(row), style);
+                let depth = (row["depth"].as_u64().unwrap_or(0) * 2)
+                    .min(r.width.saturating_sub(24) as u64) as u16;
+                cell(f, r, depth, y, 3, glyph, style);
+                cell(
+                    f,
+                    r,
+                    depth + 3,
+                    y,
+                    r.width.saturating_sub(15 + depth),
+                    title(row),
+                    style,
+                );
                 cell(
                     f,
                     r,

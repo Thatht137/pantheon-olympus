@@ -93,7 +93,9 @@ impl Deck<'_> {
     }
     pub(super) fn select_result(&mut self) -> Result<()> {
         self.view.scroll = 0;
-        self.view.detail = if self.current()["case"] == 1 {
+        self.view.detail = if self.current()["case"] == 1 && self.view.page == Page::Search {
+            Value::Null
+        } else if self.current()["case"] == 1 {
             crate::materials::check(self.old.db, self.id(), None)?
         } else if self.current()["suggestion"] == 1 {
             catalog::drafts::detail(self.old.db, self.current())?
@@ -109,9 +111,15 @@ impl Deck<'_> {
         } else {
             Value::Null
         };
+        if self.view.page == Page::Search {
+            self.fetch_source()?;
+        }
         Ok(())
     }
     fn focus(&mut self, zone: Zone) -> Result<()> {
+        if zone != Zone::Side && self.view.preview.from.is_some() {
+            self.toggle_paths()
+        }
         let v = &mut self.view;
         if v.zone == Zone::Feed && zone != Zone::Feed {
             self.events = ws::events(self.old.db)?;
@@ -145,11 +153,33 @@ impl Deck<'_> {
         match zone {
             Zone::Feed => view.feed = index,
             Zone::Nav if view.page != Page::Projects => self.nav = index,
-            Zone::Main if view.page == Page::Projects => view.side = index,
+            Zone::Main if view.page == Page::Projects => {
+                if view.side != index {
+                    view.side = index;
+                    view.scroll = 0;
+                    self.fetch_source()?;
+                }
+            }
+            Zone::Side if view.preview.from.is_some() => {
+                view.preview.index = index.min(view.preview.data.paths.len().saturating_sub(1))
+            }
             Zone::Side => view.scroll = index,
             _ if view.page == Page::Detail => view.body_scroll = index,
             _ => {
                 if view.pos != index {
+                    if view.page == Page::Projects {
+                        if let Some(row) = view.rows.get(view.pos) {
+                            let path = view
+                                .side
+                                .checked_sub(project::BUTTONS)
+                                .and_then(|n| view.docs.get(n))
+                                .map(|r| field(r, "path").to_owned())
+                                .unwrap_or_default();
+                            view.groups
+                                .cursors
+                                .insert(field(row, "id").to_string(), (view.side, path));
+                        }
+                    }
                     view.pos = index;
                     view.scroll = 0;
                     if view.page == Page::Projects {
@@ -163,6 +193,14 @@ impl Deck<'_> {
         }
         Ok(())
     }
+    pub(super) fn stat_slice(&mut self, i: usize, target: usize) -> Result<()> {
+        let start = target / ws::STAT_PAGE * ws::STAT_PAGE;
+        self.view.rows = ws::stat_rows(self.old.db, i, start)?;
+        self.view.start = start;
+        self.view.pos = (target - start).min(self.view.rows.len().saturating_sub(1));
+        Ok(())
+    }
+
     pub(super) fn move_by(&mut self, zone: Zone, step: isize) -> Result<()> {
         if self.view.page == Page::Monitor {
             return self.monitor_step(zone, step);
@@ -177,12 +215,37 @@ impl Deck<'_> {
             Zone::Nav if v.page == Page::Review => (v.pos, v.rows.len()),
             Zone::Nav if matches!(v.page, Page::Library | Page::Museum) => (v.side, v.docs.len()),
             Zone::Main if v.page == Page::Review => (v.side, array(&v.detail, "fields").len()),
-            Zone::Nav if v.page != Page::Projects => (self.nav, PAGES.len()),
-            Zone::Main if v.page == Page::Projects => (v.side, project::BUTTONS + v.docs.len()),
+            Zone::Nav if v.page != Page::Projects => {
+                (self.nav, PAGES.len() + self.visible_stats().len())
+            }
+            Zone::Main if v.stat.is_some() => {
+                let i = v.stat.unwrap();
+                let target = shift(v.start + v.pos, step, self.stats[i]);
+                if !(v.start..v.start + v.rows.len()).contains(&target) {
+                    self.stat_slice(i, target)?;
+                    return self.select_result();
+                }
+                return self.select(zone, target - v.start);
+            }
+            Zone::Main if v.page == Page::Projects => {
+                let index = v.side.saturating_sub(project::BUTTONS - 1);
+                let next = shift(index, step, v.docs.len() + 1);
+                let side = if next == 0 {
+                    if index == 0 && step != isize::MIN {
+                        v.side
+                    } else {
+                        0
+                    }
+                } else {
+                    next + project::BUTTONS - 1
+                };
+                return self.select(zone, side);
+            }
             Zone::Main if v.page == Page::Home && v.rows.is_empty() => (v.pos, 3),
             Zone::Main if v.page == Page::Search && v.rows.is_empty() => {
                 (v.pos, self.empty_search().len())
             }
+            Zone::Side if v.preview.from.is_some() => (v.preview.index, v.preview.data.paths.len()),
             Zone::Side => (v.scroll, usize::MAX),
             _ if v.page == Page::Detail => (v.body_scroll, usize::MAX),
             _ => (v.pos, v.rows.len()),
@@ -295,6 +358,13 @@ impl Deck<'_> {
         Ok(())
     }
     pub(super) fn handle(&mut self, event: Event) -> Result<()> {
+        if let Some(old) = self.view.reading {
+            let offsets = (self.view.body_scroll, self.view.scroll);
+            if offsets != old && offsets.0 <= i64::MAX as usize && offsets.1 <= i64::MAX as usize {
+                ws::workset::save_reading(self.old.db, self.current(), offsets)?;
+                self.view.reading = Some(offsets);
+            }
+        }
         let code = key(&event);
         if self.modal.is_some() {
             return self.modal_event(event);
@@ -381,6 +451,39 @@ impl Deck<'_> {
             .max(1) as isize;
         match k {
             Key::Char('q') => self.direct(Action::Quit)?,
+            Key::Right | Key::Left
+                if self.view.page == Page::Projects
+                    && zone == Zone::Main
+                    && self.view.side < project::BUTTONS =>
+            {
+                let n = project::BUTTONS;
+                self.select(
+                    zone,
+                    (self.view.side + if k == Key::Right { 1 } else { n - 1 }) % n,
+                )?;
+            }
+            Key::Char('w' | '[' | ']')
+                if self.doc().is_some() && zone == Zone::Main && !self.old.demo() =>
+            {
+                let by = match k {
+                    Key::Char('[') => -1,
+                    Key::Char(']') => 1,
+                    _ => 0,
+                };
+                if by == 0 || self.doc().is_some_and(|d| d["favorite"].is_number()) {
+                    self.direct(Action::Favorite(by))?;
+                }
+            }
+            Key::Char('h')
+                if matches!(self.view.page, Page::Projects | Page::Home)
+                    || self.view.reading.is_some() =>
+            {
+                self.direct(Action::PreviousProject)?
+            }
+            Key::Char('d') if self.view.page == Page::Search || self.doc().is_some() => {
+                self.toggle_paths()
+            }
+            Key::Esc if self.view.preview.from.is_some() => self.toggle_paths(),
             Key::Esc if !self.view.query.is_empty() && self.view.page != Page::Search => {
                 self.view.query.clear();
                 self.refresh()?;
@@ -395,7 +498,9 @@ impl Deck<'_> {
             Key::PageDown => self.move_by(zone, per_page)?,
             Key::Home => self.move_by(zone, isize::MIN)?,
             Key::End => self.move_by(zone, isize::MAX)?,
-            Key::Tab if self.view.page == Page::Search => self.direct(Action::FilterFiles)?,
+            Key::Tab if self.view.page == Page::Search && self.view.stat.is_none() => {
+                self.direct(Action::FilterFiles)?
+            }
             Key::Tab | Key::Right => self.cycle(false)?,
             Key::BackTab | Key::Left => self.cycle(true)?,
             Key::Enter => self.enter()?,
@@ -406,6 +511,13 @@ impl Deck<'_> {
             Key::F(6) if !self.old.demo() => {
                 self.old.open_recent()?;
                 self.legacy = self.old.desk.is_none();
+            }
+            Key::Char('/')
+                if self.view.page == Page::Projects
+                    && zone == Zone::Main
+                    && !self.id().is_empty() =>
+            {
+                self.form(Prompt::Document)
             }
             Key::Char('/') => self.form(if matches!(self.view.page, Page::Home | Page::Search) {
                 Prompt::Query

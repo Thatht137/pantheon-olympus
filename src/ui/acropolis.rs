@@ -8,6 +8,7 @@ mod layout;
 mod modal;
 mod project;
 mod recall;
+mod source;
 #[cfg(test)]
 mod tests;
 
@@ -103,6 +104,7 @@ enum Zone {
 enum Prompt {
     Note,
     Query,
+    Document,
     Filter,
     Next,
     Goal,
@@ -128,6 +130,10 @@ enum Action {
     Demo,
     Home,
     Resume,
+    PreviousProject,
+    Stat(usize),
+    Favorite(i32),
+    SelectDoc(usize),
     Back,
     UndoNote,
     LastNote,
@@ -207,6 +213,11 @@ struct View {
     feed_rows: Vec<Value>,
     scroll: usize,
     body_scroll: usize,
+    stat: Option<usize>,
+    start: usize,
+    reading: Option<(usize, usize)>,
+    reader: source::Reader,
+    preview: source::Preview,
     query: String,
     rows: Vec<Value>,
     docs: Vec<Value>,
@@ -229,6 +240,11 @@ impl View {
             feed_rows: vec![],
             scroll: 0,
             body_scroll: 0,
+            stat: None,
+            start: 0,
+            reading: None,
+            reader: source::Reader::default(),
+            preview: source::Preview::default(),
             query: String::new(),
             rows,
             docs: vec![],
@@ -321,6 +337,7 @@ struct Deck<'a> {
     synonyms: std::collections::HashMap<String, String>,
     draft: String,
     lookup: Option<Lookup>,
+    sources: Option<std::sync::mpsc::Sender<source::Request>>,
     generation: u64,
     size: Rect,
     last_time: Instant,
@@ -374,6 +391,7 @@ impl<'a> Deck<'a> {
                 .collect::<rusqlite::Result<_>>()?,
             draft: String::new(),
             lookup: None,
+            sources: None,
             generation: 0,
             size: Rect::new(0, 0, 136, 31),
             last_time: Instant::now(),
@@ -437,6 +455,7 @@ impl<'a> Deck<'a> {
         if self.stack.len() >= 48 {
             self.stack.remove(0);
         }
+        self.nav = self.nav.min(PAGES.len() - 1);
         if v.page.number() < PAGES.len() {
             self.nav = v.page.number();
         }
@@ -467,8 +486,10 @@ impl<'a> Deck<'a> {
             if self.view.page.number() < PAGES.len() {
                 self.nav = self.view.page.number();
             }
-            if matches!(self.view.page, Page::Home | Page::Projects | Page::Monitor)
-                || archive::local(self.view.page)
+            if matches!(
+                self.view.page,
+                Page::Home | Page::Projects | Page::Monitor | Page::Search
+            ) || archive::local(self.view.page)
                 || recall::local(self.view.page)
             {
                 self.refresh()?;
@@ -504,6 +525,22 @@ impl<'a> Deck<'a> {
             if self.view.page == Page::Projects {
                 self.load_docs(false)?;
             }
+        } else if self.view.page == Page::Search {
+            if let Some(i) = self.view.stat {
+                let pos = self.view.start + self.view.pos;
+                let id = self.id().to_owned();
+                let path = field(self.current(), "path").to_owned();
+                self.stat_slice(i, pos.min(self.stats[i].saturating_sub(1)))?;
+                if let Some(at) = self
+                    .view
+                    .rows
+                    .iter()
+                    .position(|r| field(r, "id") == id && field(r, "path") == path)
+                {
+                    self.view.pos = at;
+                }
+            }
+            self.select_result()?;
         } else if archive::local(self.view.page) {
             self.reload_archive()?;
         } else if recall::local(self.view.page) {
@@ -561,6 +598,7 @@ impl<'a> Deck<'a> {
             self.finish_find()?;
             changed = true;
         }
+        changed |= self.view.preview.poll()?;
         if self.last_time.elapsed() >= Duration::from_secs(1) {
             self.last_time = Instant::now();
             let version = self

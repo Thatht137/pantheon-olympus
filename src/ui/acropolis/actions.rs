@@ -2,6 +2,9 @@ use super::*;
 
 impl Deck<'_> {
     pub(super) fn empty_search(&self) -> Vec<(&'static str, Action)> {
+        if self.view.stat.is_some() {
+            return vec![];
+        }
         let l = self.old.look;
         let mut options = vec![];
         if self.view.query.split_whitespace().any(ws::condition) {
@@ -35,6 +38,14 @@ impl Deck<'_> {
         let l = self.old.look;
         match a {
             Action::Page(page) => self.navigate(page)?,
+            Action::Stat(i)=>{
+                self.stats=ws::stats(db)?;
+                if self.stats[i]==0{return Ok(())}
+                let mut view=View::new(Page::Search,ws::stat_rows(db,i,0)?);
+                view.stat=Some(i);
+                self.switch(view);
+                self.select_result()?;
+            }
             Action::Fold(n) => {
                 ensure!(self.view.page == Page::Projects, "请选择项目");
                 if n == 5 {
@@ -134,6 +145,41 @@ impl Deck<'_> {
                     self.detail(key)?;
                 }
             }
+            Action::PreviousProject => {
+                let current = if self.view.page==Page::Projects { &id } else { field(self.current(),"project") };
+                let Some(target)=ws::workset::previous(db,current)? else {
+                    self.old.message=l.t("没有上一个项目","No previous project").into();
+                    return Ok(());
+                };
+                if self.view.page==Page::Detail && self.stack.last().is_some_and(|v|v.page==Page::Projects) {
+                    self.back()?;
+                }
+                self.project_page(&target)?;
+                ensure!(self.id()==target,"项目已变化");
+                if self.doc().is_some(){
+                    self.open_doc()?;
+                } else if field(self.current(),"anchor").is_empty(){
+                    ws::remember(db,&target,"project","","resume")?;
+                } else {
+                    self.missing_stop();
+                }
+            }
+            Action::SelectDoc(i)=>{
+                let row=self.pending[i].take();
+                let path=field(&row,"path");
+                let docs=ws::docs(db,&id,path)?;
+                let index=docs.iter().position(|d|d["path"]==path).context("文件位置已变化")?;
+                self.view.docs=docs;
+                self.view.zone=Zone::Main;
+                self.view.side=project::BUTTONS+index;
+                self.view.scroll=0;
+                self.fetch_source()?;
+            }
+            Action::Favorite(shift) => {
+                let path=field(self.doc().context("请选择项目文件")?,"path").to_owned();
+                ws::workset::favorite(db,&id,&path,shift)?;
+                self.load_docs(false)?;
+            }
             Action::Pin => {
                 let pinned = self.current()["pinned"] == 1;
                 ws::configure(db, &id, "pinned", if pinned { "0" } else { "1" })?;
@@ -174,8 +220,8 @@ impl Deck<'_> {
                     lines: vec![
                         self.old.name.into(),
                         l.t(
-                            "清除停点路径和活动记录。保留项目、速记和原件。",
-                            "Remove resume paths and activities. Keep projects, notes and files.",
+                            "清除停点、阅读位置和活动记录。保留常用文件、项目、速记和原件。",
+                            "Clear history, stops and reading positions. Keep favorites, notes and files.",
                         )
                         .into(),
                     ],
@@ -186,7 +232,7 @@ impl Deck<'_> {
             Action::ConfirmClear => {
                 ensure!(!self.old.demo(), "演示只读");
                 let tx = db.unchecked_transaction()?;
-                tx.execute_batch("DELETE FROM activities; DELETE FROM work_context; DELETE FROM git_snapshot; DELETE FROM activity_reads; DELETE FROM settings WHERE key='start_object';")?;
+                tx.execute_batch("DELETE FROM activities; DELETE FROM reading_positions; DELETE FROM work_context; DELETE FROM git_snapshot; DELETE FROM activity_reads; DELETE FROM settings WHERE key='start_object';")?;
                 tx.commit()?;
                 self.refresh()?;
             }
@@ -281,7 +327,7 @@ impl Deck<'_> {
                 self.git_refresh()?;
                 self.refresh()?;
             }
-            Action::Folder => self.locate(false)?,
+            Action::Folder => self.folder()?,
             Action::Files => {
                 if self.current()["kind"] == "project" {
                     self.project_page(&id)?;
@@ -369,6 +415,7 @@ impl Deck<'_> {
             self.view.docs = ws::docs(self.old.db, id, path)?;
             if let Some(i) = self.view.docs.iter().position(|d| d["path"] == path) {
                 self.view.side = project::BUTTONS + i;
+                self.fetch_source()?;
             } else {
                 self.view.side = 0;
                 self.old.sheet(
@@ -414,7 +461,9 @@ impl Deck<'_> {
         if id.is_empty() {
             return Ok(());
         }
-        let r = if id.starts_with("item:") || id.starts_with("draft:") {
+        let r = if self.current()["kind"] == "file" && self.current()["path"].is_string() {
+            crate::materials::inspect(self.old.db, self.current())?
+        } else if id.starts_with("item:") || id.starts_with("draft:") {
             self.current().clone()
         } else {
             let mut row = catalog::get_record(self.old.db, id)?;
@@ -492,6 +541,9 @@ impl Deck<'_> {
     }
 
     pub(super) fn enter(&mut self) -> Result<()> {
+        if self.view.preview.from.is_some() {
+            return self.locate(false);
+        }
         if self.view.page == Page::Monitor {
             return self.monitor_enter();
         }
@@ -506,7 +558,14 @@ impl Deck<'_> {
                 self.view.zone = Zone::Main;
                 return Ok(());
             }
-            return self.navigate(PAGES[self.nav]);
+            if let Some(&page) = PAGES.get(self.nav) {
+                return self.navigate(page);
+            }
+            if let Some(&index) = self.visible_stats().get(self.nav - PAGES.len()) {
+                return self.direct(Action::Stat(index));
+            }
+            self.nav = 0;
+            return Ok(());
         }
         if self.view.zone == Zone::Feed {
             let id = self
@@ -551,6 +610,9 @@ impl Deck<'_> {
             return self.detail(&id);
         }
         if self.view.page == Page::Search && self.view.rows.is_empty() {
+            if self.view.stat.is_some() {
+                return self.back();
+            }
             if let Some((_, action)) = self.empty_search().get(self.view.pos) {
                 return self.direct(*action);
             }
@@ -583,11 +645,9 @@ impl Deck<'_> {
                 }
                 1 => self.manage(control::Op::Tool("editor")),
                 2 => self.manage(control::Op::Tool("terminal")),
-                3 => self.folder(),
-                4 => self.direct(Action::Files),
-                5 => self.manage(control::Op::Jobs),
-                6 => self.direct(Action::Prompt(Prompt::Next)),
-                7 => {
+                3 => self.direct(Action::Files),
+                4 => self.manage(control::Op::Jobs),
+                5 => {
                     self.project_menu();
                     Ok(())
                 }
@@ -631,9 +691,23 @@ impl Deck<'_> {
         };
         file["owner"] = self.current()["title"].clone();
         file["next_step"] = self.current()["next_step"].clone();
-        let file = crate::materials::inspect(self.old.db, &file)?;
+        let mut file = crate::materials::inspect(self.old.db, &file)?;
+        let mut body = String::new();
+        if let Some(indexed) = file["file_id"].as_str() {
+            let text = ws::excerpt::read(self.old.db, indexed, &path)?.unwrap_or_default();
+            if text.chars().nth(2000).is_some() {
+                body = text;
+            } else {
+                file["snippet"] = json!(text);
+            }
+        }
         ws::remember(self.old.db, &id, "project", &path, "OPEN")?;
-        self.switch(View::new(Page::Detail, vec![file]));
+        let offsets = ws::workset::reading(self.old.db, &file)?;
+        let mut view = View::new(Page::Detail, vec![file]);
+        (view.body_scroll, view.scroll) = offsets;
+        view.reading = Some(offsets);
+        view.reader.body = body;
+        self.switch(view);
         Ok(())
     }
     pub(super) fn folder(&mut self) -> Result<()> {
@@ -644,7 +718,23 @@ impl Deck<'_> {
             .open_path(self.old.db, location, &id, "", "FOLDER")
     }
     pub(super) fn locate(&mut self, original: bool) -> Result<()> {
-        let r = self.doc().unwrap_or_else(|| self.current()).clone();
+        let source = &self.view.preview;
+        let r = if self.view.page == Page::Search
+            && (source.from.is_some() || self.current()["case"] == 1 || source.data.hit.is_some())
+        {
+            source
+                .data
+                .paths
+                .get(source.index)
+                .context("原件位置不可用")?
+        } else {
+            self.doc().unwrap_or_else(|| self.current())
+        }
+        .clone();
+        ensure!(
+            r["state"] != "missing" || self.doc().is_none(),
+            "此位置已离线"
+        );
         let location = if let Some(n) = r["item_id"].as_i64() {
             files::inventory_path(self.old.db, n, original)?
         } else if r["file_id"].is_string() && r["path"].is_string() && !self.old.demo() {

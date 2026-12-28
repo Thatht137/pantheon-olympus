@@ -1,5 +1,7 @@
 use super::*;
 use crate::tasks::{self, Preview, Runner, Spec};
+mod log;
+use log::Jump;
 mod screen;
 pub(super) use screen::grid;
 mod editor;
@@ -39,6 +41,8 @@ pub(super) enum Op {
     Group(usize),
     Follow,
     Find,
+    Mark,
+    Jump(Jump),
     Copy,
     Inspect,
     Stop,
@@ -55,6 +59,7 @@ pub(super) struct State {
     group: usize,
     paused: Option<Vec<(usize, String)>>,
     filter: String,
+    context: bool,
     end: usize,
     sort: usize,
 }
@@ -62,6 +67,7 @@ pub(super) struct State {
 #[derive(Default)]
 pub(super) struct Control {
     pub(super) runner: Runner,
+    marks: std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
     pub(super) recent: Vec<Value>,
     pub(super) quit: bool,
     specs: Vec<Spec>,
@@ -254,6 +260,8 @@ impl Deck<'_> {
                 self.view.zone = Zone::Side;
             }
             Find => self.form(Prompt::Manage(Input::LogSearch)),
+            Mark => self.mark_log(),
+            Jump(to) => self.jump_log(to),
             Inspect => {
                 let lines = self.display_lines();
                 if let Some((_, body)) = lines.get(self.log_position(lines.len())) {

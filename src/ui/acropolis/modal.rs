@@ -5,6 +5,7 @@ impl Prompt {
         match self {
             Self::Note => l.t("速记", "Quick note"),
             Self::Query => l.t("全库查找", "Search workspace"),
+            Self::Document => l.t("查找项目文件", "Find project file"),
             Self::Filter => l.t("当前页", "Filter page"),
             Self::Next => l.t("记录停点", "Next step"),
             Self::Goal => l.t("当前目标", "Goal"),
@@ -24,11 +25,14 @@ fn terms(a: Action) -> &'static str {
         Action::Note => "速记 quick note capture",
         Action::NoteSource => "回到速记来源 note source origin",
         Action::Prompt(Prompt::Query) => "全库查找 搜索 search workspace find",
+        Action::Prompt(Prompt::Document) => "查找项目文件 工作集 find project file workset",
         Action::Prompt(Prompt::Next) => "记录停点 next step",
         Action::Prompt(Prompt::Goal) => "编辑目标 set goal",
         Action::Prompt(Prompt::Keyword) => "同义词 synonym",
         Action::Resume => "恢复上次工作 继续 resume work",
         Action::Back => "返回上一个对象 back previous",
+        Action::PreviousProject => "上一个项目 切换项目 previous project last project switch",
+        Action::Favorite(0) => "常用 工作集 固定 favorite pin file workset",
         Action::Choose => "切换工作区 switch workspace",
         Action::Register => "登记项目 register project",
         Action::Access => "交接 mcp handoff",
@@ -82,7 +86,11 @@ impl Deck<'_> {
             Prompt::Query | Prompt::Filter => &self.view.query,
             Prompt::Next => field(self.current(), "next_step"),
             Prompt::Goal => field(self.current(), "goal"),
-            Prompt::Keyword | Prompt::Associate | Prompt::Destination | Prompt::LocatePath => "",
+            Prompt::Document
+            | Prompt::Keyword
+            | Prompt::Associate
+            | Prompt::Destination
+            | Prompt::LocatePath => "",
         };
         self.modal = Some(Modal::Form {
             prompt,
@@ -164,8 +172,8 @@ impl Deck<'_> {
             Page::Palace => lines.insert(
                 0,
                 l.t(
-                    "b  转为问题    l  关联    d  建议    ]  展开    g  关系",
-                    "b  Question    l  Link    d  Suggestions    ]  Expand    g  Actions",
+                    "w  提到这里    l  关联    d  建议    b  转为问题    ]  展开",
+                    "w  Mentions    l  Link    d  Suggestions    b  Question    ]  Expand",
                 ),
             ),
             Page::Timeline => lines.insert(
@@ -202,6 +210,14 @@ impl Deck<'_> {
             lines.insert(
                 0,
                 l.t(
+                    "e  错误    w  警告    b  书签",
+                    "e  Error    w  Warning    b  Bookmark",
+                ),
+            );
+            lines.insert(1, l.t("[ ]  命中位置或书签", "[ ]  Matches or bookmarks"));
+            lines.insert(
+                0,
+                l.t(
                     "Space  跟随    /  日志查找    y  复制选中行",
                     "Space  Follow    /  Find in log    y  Copy line",
                 ),
@@ -214,11 +230,34 @@ impl Deck<'_> {
                 ),
             );
         }
-        if self.view.page == Page::Search {
+        if self.view.page == Page::Search && self.view.stat.is_none() {
             lines.insert(0, l.t("Tab  档案与文件", "Tab  Records / files"));
         }
         if matches!(self.view.page, Page::Projects | Page::Home) {
             lines.insert(0, l.t("b  置顶    .  记录停点", "b  Pin    .  Next step"));
+        }
+        if self.view.page == Page::Search || self.view.page == Page::Projects {
+            lines.insert(
+                0,
+                l.t("d  完整路径    o  定位", "d  Full paths    o  Locate"),
+            );
+        }
+        if self.view.page == Page::Projects {
+            lines.insert(
+                0,
+                l.t("← →  切换操作    ↓  文件", "← →  Actions    ↓  Files"),
+            );
+            lines.insert(
+                1,
+                l.t(
+                    "w  常用文件    [ ]  调整顺序",
+                    "w  Pin file    [ ]  Reorder",
+                ),
+            );
+            lines.insert(2, l.t("/  查找项目文件", "/  Find project files"));
+        }
+        if matches!(self.view.page, Page::Home | Page::Projects) || self.view.reading.is_some() {
+            lines.insert(0, l.t("h  上一个项目", "h  Last project"));
         }
         self.old.sheet(
             l.t("操作帮助", "Help"),
@@ -397,6 +436,37 @@ impl Deck<'_> {
                 }
             }
         }
+        if self.view.page == Page::Projects && !self.id().is_empty() {
+            items.push((
+                Prompt::Document.title(l).into(),
+                Action::Prompt(Prompt::Document),
+            ));
+        }
+        if !self.old.demo() {
+            items.push((
+                l.t("上一个项目", "Previous project").into(),
+                Action::PreviousProject,
+            ));
+            if let Some(doc) = self.doc() {
+                let pinned = doc["favorite"].is_number();
+                let name = if pinned {
+                    l.t("移出工作集", "Unpin file")
+                } else {
+                    l.t("加入工作集", "Pin file")
+                };
+                items.insert(0, (name.into(), Action::Favorite(0)));
+                if pinned {
+                    items.push((
+                        l.t("常用文件上移", "Move favorite up").into(),
+                        Action::Favorite(-1),
+                    ));
+                    items.push((
+                        l.t("常用文件下移", "Move favorite down").into(),
+                        Action::Favorite(1),
+                    ));
+                }
+            }
+        }
         if self.current()["note_source"]["id"].is_string() {
             items.push((
                 l.t("回到速记来源", "Return to note source").into(),
@@ -422,7 +492,17 @@ impl Deck<'_> {
         for page in PAGES {
             items.push((page.name(l).into(), Action::Page(page)));
         }
-        if self.view.page == Page::Search {
+        for (i, n) in self.stats.iter().enumerate().filter(|(_, n)| **n > 0) {
+            items.push((
+                format!(
+                    "{}    {} {n}",
+                    l.t("工作区", "Workspace"),
+                    layout::stat_name(l, i)
+                ),
+                Action::Stat(i),
+            ));
+        }
+        if self.view.page == Page::Search && self.view.stat.is_none() {
             for (i, token) in self
                 .view
                 .query
@@ -506,6 +586,26 @@ impl Deck<'_> {
                 self.refresh()?;
             }
             Prompt::Query => self.find(text.into(), false)?,
+            Prompt::Document => {
+                ensure!(!text.is_empty(), "请填写文件名或路径");
+                let files = ws::find_docs(db, &id, "", text)?;
+                ensure!(!files.is_empty(), "没有匹配文件");
+                let options = files
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let label = row["short_path"]
+                            .as_str()
+                            .unwrap_or_else(|| field(row, "title"));
+                        (label.to_string(), Action::SelectDoc(i))
+                    })
+                    .collect();
+                self.pending = json!(files);
+                self.menu(Prompt::Document.title(l), options);
+            }
+            Prompt::Filter if self.view.page == Page::Library && self.view.shelf.mode == 0 => {
+                self.filter_branch(text)?
+            }
             Prompt::Filter => {
                 self.view.query = text.into();
                 self.refresh()?;
@@ -784,7 +884,7 @@ impl Deck<'_> {
                 {
                     self.choices.push((part(r, 0, 2, r.width, 1), 0));
                 }
-                let save = if matches!(prompt, Prompt::Query | Prompt::Filter) {
+                let save = if matches!(prompt, Prompt::Query | Prompt::Filter | Prompt::Document) {
                     l.t("查找", "Find")
                 } else {
                     l.t("保存", "Save")

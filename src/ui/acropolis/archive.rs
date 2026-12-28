@@ -129,6 +129,27 @@ impl Deck<'_> {
         Ok(())
     }
 
+    pub(super) fn filter_branch(&mut self, query: &str) -> Result<()> {
+        if query.is_empty() {
+            if self.view.query.is_empty() {
+                return Ok(());
+            }
+            return self.back();
+        }
+        let mut v = View::new(Page::Library, vec![]);
+        v.shelf.root = self.view.shelf.root.clone();
+        v.shelf.folder = self.view.shelf.folder.clone();
+        v.query = query.to_owned();
+        Self::load_library(self.old.db, &mut v)?;
+        v.pos = v.rows.iter().position(|r| r["kind"] == "file").unwrap_or(0);
+        if self.view.query.is_empty() {
+            self.switch(v)
+        } else {
+            self.view = v;
+        }
+        self.archive_detail()
+    }
+
     fn load_wall(db: &rusqlite::Connection, v: &mut View) -> Result<()> {
         let mut result = mat::exhibits(db, &v.query)?;
         let mut years = BTreeSet::new();
@@ -331,6 +352,10 @@ impl Deck<'_> {
             }
             Key::Esc if v.zone == Zone::Side => {
                 self.view.zone = Zone::Main;
+                return Ok(true);
+            }
+            Key::Esc if v.page == Page::Library && v.shelf.mode == 0 && !v.query.is_empty() => {
+                self.back()?;
                 return Ok(true);
             }
             Key::Char(' ') if v.page == Page::Review && v.zone == Zone::Main => Toggle(v.side),

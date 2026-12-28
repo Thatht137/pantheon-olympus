@@ -13,6 +13,7 @@ pub(super) struct State {
     trail: Vec<(String, String)>,
     relation: String,
     suggested: bool,
+    mentions: Option<usize>,
     expanded: bool,
     history: bool,
 }
@@ -78,6 +79,8 @@ pub(super) enum Op {
     Remove,
     ConfirmRemove,
     Inferred,
+    Mentions,
+    LinkMention,
     Relations,
     Filter(usize),
     Expand,
@@ -228,7 +231,11 @@ impl Deck<'_> {
             }
             Page::Palace => {
                 v.detail = catalog::get_record(db, id)?;
-                v.docs = mem::adjacent(db, id, v.recall.suggested, &v.recall.relation)?;
+                v.docs = if v.recall.mentions.is_some() {
+                    mem::mentions(db, id)?
+                } else {
+                    mem::adjacent(db, id, v.recall.suggested, &v.recall.relation)?
+                };
                 v.side = v.side.min(v.docs.len().saturating_sub(1));
             }
             Page::Timeline => {
@@ -341,6 +348,9 @@ impl Deck<'_> {
             (Page::Research, Key::Char('h')) => History,
             (Page::Research, Key::Char('.')) => Form(Input::Next),
             (Page::Palace, Key::Char('b')) => Form(Input::Promote),
+            (Page::Palace, Key::Char('w')) => Mentions,
+            (Page::Palace, Key::Esc) if self.view.recall.mentions.is_some() => Mentions,
+            (Page::Palace, Key::Char('l')) if self.view.recall.mentions.is_some() => LinkMention,
             (Page::Palace, Key::Char('l')) => Form(Input::Seek),
             (Page::Palace, Key::Char('d')) => Inferred,
             (Page::Palace, Key::Char(']')) => Expand,

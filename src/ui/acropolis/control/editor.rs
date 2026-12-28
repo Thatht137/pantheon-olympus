@@ -86,6 +86,7 @@ impl Deck<'_> {
         if input == Input::LogSearch {
             self.hold_log();
             self.view.control.filter = text.to_lowercase();
+            self.view.control.context = false;
             self.view.scroll = 0;
             self.view.zone = Zone::Side;
             return Ok(());
@@ -245,6 +246,18 @@ impl Deck<'_> {
         match op {
             Settings | Jobs | Tool(_) => {
                 self.control.specs = tasks::definitions(db, &id)?;
+                if op == Jobs {
+                    if let Some(task) = self.control.recent.iter().find(|t| {
+                        t["project"] == id
+                            && self
+                                .control
+                                .specs
+                                .iter()
+                                .any(|s| s.role == "job" && s.id == t["task"])
+                    }) {
+                        self.control.specs.sort_by_key(|s| s.id != task["task"]);
+                    }
+                }
                 let mut options = vec![];
                 let role = match op {
                     Tool(r) => r,

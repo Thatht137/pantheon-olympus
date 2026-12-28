@@ -283,7 +283,15 @@ impl Deck<'_> {
             for (i, (name, op)) in [
                 ("关系", Relations),
                 ("建议", Inferred),
-                ("关联", Form(Input::Seek)),
+                (
+                    "关联",
+                    if self.view.recall.mentions.is_some() {
+                        LinkMention
+                    } else {
+                        Form(Input::Seek)
+                    },
+                ),
+                ("提及", Mentions),
                 ("操作", More),
             ]
             .into_iter()
@@ -294,7 +302,11 @@ impl Deck<'_> {
                     part(r, i as u16 * 10, 0, 9, 1),
                     name,
                     op,
-                    op == Inferred && self.view.recall.suggested,
+                    if self.view.recall.mentions.is_some() {
+                        op == Mentions
+                    } else {
+                        op == Inferred && self.view.recall.suggested
+                    },
                 );
             }
             let v = &self.view;
@@ -335,7 +347,11 @@ impl Deck<'_> {
                     0,
                     7,
                     r.width,
-                    l.t("l  关联节点", "l  Link another node"),
+                    if v.recall.mentions.is_some() {
+                        l.t("暂无提及", "No mentions")
+                    } else {
+                        l.t("l  关联节点", "l  Link another node")
+                    },
                     l.ice(),
                 );
             }
@@ -343,7 +359,8 @@ impl Deck<'_> {
             let start = offset(active, n, cap);
             for (j, i) in (start..n).take(cap).enumerate() {
                 let node = &self.view.docs[i];
-                let proposed = node["confirmed"] != 1;
+                let mentioned = node["mention"].is_string();
+                let proposed = !mentioned && node["confirmed"] != 1;
                 let arrow = match (field(node, "direction"), proposed) {
                     ("in", true) => "←┄",
                     ("in", false) => "←─",
@@ -363,11 +380,15 @@ impl Deck<'_> {
                 } else {
                     ""
                 };
-                let label = format!(
-                    "  {arrow}  {hint}{}    {}",
-                    field(node, "relation"),
-                    title(node)
-                );
+                let label = if mentioned {
+                    format!("  {}    {}", label(l, field(node, "kind")), title(node))
+                } else {
+                    format!(
+                        "  {arrow}  {hint}{}    {}",
+                        field(node, "relation"),
+                        title(node)
+                    )
+                };
                 line(f, r, y, style);
                 cell(f, r, 0, y, r.width, &label, style);
                 self.hit(part(r, 0, y, r.width, 1), Hit::Select(Zone::Main, i));
@@ -391,9 +412,24 @@ impl Deck<'_> {
             let r = l.box_in(
                 f,
                 g.detail,
-                l.t("3 原文 / 关系", "3 Source / Link"),
+                if self.view.recall.mentions.is_some() {
+                    l.t("3 提到这里", "3 Mentions")
+                } else {
+                    l.t("3 原文 / 关系", "3 Source / Link")
+                },
                 self.view.zone == Zone::Side,
             );
+            if self.view.recall.mentions.is_some() {
+                if let Some(edge) = self.view.docs.get(self.view.side) {
+                    let lines = vec![
+                        title(edge).into(),
+                        String::new(),
+                        field(edge, "basis").into(),
+                    ];
+                    self.lines(f, r, &lines);
+                }
+                return;
+            }
             let row = self.current();
             let mut lines = vec![title(row).into()];
             if field(row, "summary") != title(row) {
@@ -416,8 +452,9 @@ impl Deck<'_> {
                 if edge["confirmed"] != 1 {
                     lines.push(l.t("建议", "Suggested").into());
                 }
-                if title(edge) != field(edge, "summary") {
-                    lines.push(field(edge, "summary").into());
+                let summary = field(edge, "summary");
+                if title(edge) != summary && !summary.contains(field(edge, "basis")) {
+                    lines.push(summary.into());
                 }
             }
             self.lines(f, r, &lines);

@@ -37,7 +37,7 @@ def verify(binary, root):
     esc = b"\x1b"
     down = b"\x1b[B"
     terminal(env, args, [
-        (intro, b"\r"), (b"03.txt", down * 10), (b"", b"\x0e"),
+        (intro, b"\r"), (b"03.txt", down * 3), (b"", b"\x0e"),
         (b"Quick note", note + b"\r"), (b"Note saved", b"."),
         (b"Next step", step + b"\r"), (b"Saved", b"?"),
         (b"Help", esc), (b"", b"\x1bOS"), (b"", esc), (b"", b"q"),

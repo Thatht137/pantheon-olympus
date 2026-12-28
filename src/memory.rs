@@ -16,7 +16,7 @@ mod revisit;
 #[cfg(test)]
 pub(crate) mod tests;
 pub use chronicle::{annual, imports, timeline};
-pub use links::{add_link, adjacent, ideas, remove_link};
+pub use links::{add_link, adjacent, ideas, mentions, remove_link};
 use revisit::verified_clue;
 pub use revisit::{clues, evidence_scope, observe, refresh, respond, toggle_scope};
 pub use study::{attempt, change_status, configure, draft, promote, questions, story};

@@ -8,7 +8,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+pub mod excerpt;
 mod search;
+pub mod workset;
 pub use search::{condition, find, unindexed, without_filter};
 
 pub fn device() -> String {
@@ -178,7 +180,11 @@ fn distinguish_files(rows: &mut [Value], key: &str) {
             continue;
         };
         if let Some(name) = path.file_name() {
-            let owner = row["id"].as_str().unwrap_or_default().to_owned();
+            let owner = if row["kind"] == "file" {
+                String::new()
+            } else {
+                row["id"].as_str().unwrap_or_default().to_owned()
+            };
             groups
                 .entry((owner, name.to_owned()))
                 .or_default()
@@ -245,22 +251,93 @@ pub fn events(db: &Connection) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+const ACTIVE: &str = "kind NOT IN ('file','plan') AND status!='archived'";
+const STUDIES: &str = "kind IN ('experiment','study','discovery')";
+const ORIGINALS:&str="FROM locations l JOIN roots r ON l.root_id=r.id
+          WHERE l.state!='changed' AND NOT EXISTS(SELECT 1 FROM inventory_sources s WHERE s.path=r.path AND s.revision>0)";
+
 pub fn stats(db: &Connection) -> Result<[usize; 5]> {
-    Ok(db.query_row("SELECT count(*),coalesce(sum(kind IN ('experiment','study','discovery')),0),
-        (SELECT coalesce(sum(files),0) FROM inventory_sources)+(SELECT count(*) FROM locations l JOIN roots r ON l.root_id=r.id
-          WHERE l.state!='changed' AND NOT EXISTS(SELECT 1 FROM inventory_sources s WHERE s.path=r.path AND s.revision>0)),
+    Ok(db.query_row(
+        &format!(
+            "SELECT count(*),coalesce(sum({STUDIES}),0),
+        (SELECT coalesce(sum(files),0) FROM inventory_sources)+(SELECT count(*) {ORIGINALS}),
         (SELECT count(*) FROM certified_works),
-        coalesce(sum(status='paused'),0) FROM records WHERE kind NOT IN ('file','plan') AND status!='archived'",
-        [],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?]))?)
+        coalesce(sum(status='paused'),0) FROM records WHERE {ACTIVE}"
+        ),
+        [],
+        |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+    )?)
+}
+
+pub const STAT_PAGE: usize = 200;
+
+pub fn stat_rows(db: &Connection, kind: usize, offset: usize) -> Result<Vec<Value>> {
+    if kind == 2 {
+        let count: usize =
+            db.query_row(&format!("SELECT count(*) {ORIGINALS}"), [], |r| r.get(0))?;
+        let mut entries = if offset < count {
+            rows(
+                db,
+                &format!(
+                    "SELECT l.file_id AS id,l.file_id,l.path,l.state,'file' AS kind {ORIGINALS}
+                ORDER BY l.rowid LIMIT ? OFFSET ?"
+                ),
+                [STAT_PAGE, offset],
+            )?
+        } else {
+            vec![]
+        };
+        for item in &mut entries {
+            item["title"] = json!(Path::new(item["path"].as_str().unwrap_or_default())
+                .file_name()
+                .and_then(|s| s.to_str()));
+        }
+        if entries.len() < STAT_PAGE && !db::is_demo(db) {
+            let mut page = files::inventory::list(
+                db,
+                "",
+                offset.saturating_sub(count),
+                STAT_PAGE - entries.len(),
+            )?;
+            for item in page["rows"].as_array_mut().into_iter().flatten() {
+                item["item_id"] = item["id"].clone();
+                item["id"] = json!(format!("item:{}", item["id"]));
+                item["kind"] = json!("file");
+                entries.push(item.take());
+            }
+        }
+        distinguish_files(&mut entries, "path");
+        return Ok(entries);
+    }
+    let filter = match kind {
+        0 => "1",
+        1 => STUDIES,
+        3 => "id IN (SELECT id FROM certified_works)",
+        4 => "status='paused'",
+        _ => anyhow::bail!("无此分组"),
+    };
+    rows(
+        db,
+        &format!(
+            "SELECT id,kind,title,status,summary FROM records WHERE {ACTIVE} AND {filter}
+        ORDER BY updated_at DESC,title COLLATE NOCASE,id LIMIT ? OFFSET ?"
+        ),
+        [STAT_PAGE, offset],
+    )
 }
 
 pub fn docs(db: &Connection, id: &str, anchor: &str) -> Result<Vec<Value>> {
+    find_docs(db, id, anchor, "")
+}
+
+pub fn find_docs(db: &Connection, id: &str, anchor: &str, term: &str) -> Result<Vec<Value>> {
     let mut docs=rows(db,"WITH available AS (
-        SELECT l.path,l.file_id,l.state FROM roots r JOIN locations l ON r.id=l.root_id WHERE r.record_id=?1
-        UNION SELECT l.path,l.file_id,l.state FROM record_files q JOIN locations l ON q.file_id=l.file_id WHERE q.record_id=?1
+        SELECT l.path,l.file_id,l.state,l.root_id FROM roots r JOIN locations l ON r.id=l.root_id WHERE r.record_id=?1
+        UNION SELECT l.path,l.file_id,l.state,l.root_id FROM record_files q JOIN locations l ON q.file_id=l.file_id WHERE q.record_id=?1
     ), current AS (
-        SELECT * FROM available WHERE state!='changed' ORDER BY path=?2 DESC,path LIMIT 2000
-    ) SELECT * FROM current ORDER BY path",params![id,anchor])?;
+        SELECT * FROM available WHERE state!='changed' AND (?4='' OR instr(lower(path),lower(?4))) ORDER BY path=?2 DESC,
+        path IN (SELECT path FROM project_favorites WHERE project=?1 AND device=?3) DESC,path LIMIT 2000+(SELECT count(*) FROM project_favorites WHERE project=?1 AND device=?3)
+    ) SELECT * FROM current ORDER BY path",params![id,anchor,device(),term])?;
     for row in &mut docs {
         row["title"] = json!(Path::new(row["path"].as_str().unwrap_or(""))
             .file_name()
@@ -272,17 +349,20 @@ pub fn docs(db: &Connection, id: &str, anchor: &str) -> Result<Vec<Value>> {
         "WITH roots_for_project AS (
         SELECT path FROM project_paths WHERE record_id=?1
     ), nearby AS (
-        SELECT i.id AS item_id,i.title,d.path AS folder,i.modified_ns
+        SELECT i.id AS item_id,i.title,d.path AS folder,i.modified_ns,d.source_id
         FROM roots_for_project p JOIN inventory_directories d
             ON d.path>=p.path AND d.path<p.path||char(1114111)
             AND (d.path=p.path OR substr(d.path,1,length(p.path)+1)=p.path||?2)
         JOIN inventory_items i ON i.directory_id=d.id
-        WHERE NOT EXISTS (SELECT 1 FROM project_paths q WHERE q.record_id!=?1
+        WHERE (?5='' OR instr(lower(d.path||?2||i.title),lower(?5)))
+        AND NOT EXISTS (SELECT 1 FROM project_paths q WHERE q.record_id!=?1
             AND substr(q.path,1,length(p.path)+1)=p.path||?2
             AND (d.path=q.path OR substr(d.path,1,length(q.path)+1)=q.path||?2))
-        ORDER BY (d.path||?2||i.title)=?3 DESC,i.modified_ns DESC,i.id DESC LIMIT 150
+        ORDER BY (d.path||?2||i.title)=?3 DESC,
+        (d.path||?2||i.title) IN (SELECT path FROM project_favorites WHERE project=?1 AND device=?4) DESC,
+        i.modified_ns DESC,i.id DESC LIMIT 150+(SELECT count(*) FROM project_favorites WHERE project=?1 AND device=?4)
     ) SELECT * FROM nearby ORDER BY modified_ns DESC,item_id DESC",
-        params![id, std::path::MAIN_SEPARATOR_STR, anchor],
+        params![id, std::path::MAIN_SEPARATOR_STR, anchor, device(),term],
     )?;
     for row in &mut originals {
         row["path"] = json!(PathBuf::from(row["folder"].as_str().unwrap_or(""))
@@ -291,6 +371,9 @@ pub fn docs(db: &Connection, id: &str, anchor: &str) -> Result<Vec<Value>> {
     let mut unique = std::collections::HashSet::new();
     docs.extend(originals);
     docs.retain(|r| unique.insert(r["path"].to_string()));
+    if term.is_empty() {
+        workset::order(db, id, &mut docs)?;
+    }
     distinguish_files(&mut docs, "path");
     Ok(docs)
 }

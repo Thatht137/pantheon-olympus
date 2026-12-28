@@ -221,7 +221,29 @@ pub(in crate::ui) fn hints(
     targets
 }
 
+pub(super) fn stat_name(l: Look, i: usize) -> &'static str {
+    [
+        l.t("档案", "Records"),
+        l.t("问题", "Studies"),
+        l.t("原件", "Files"),
+        l.t("成果", "Works"),
+        l.t("暂停", "Paused"),
+    ][i]
+}
+
 impl Deck<'_> {
+    pub(super) fn visible_stats(&self) -> Vec<usize> {
+        let h = Grid::new(self.size, Zone::Nav, self.view.page == Page::Home)
+            .nav
+            .height;
+        if h < 15 {
+            return vec![];
+        }
+        (0..self.stats.len())
+            .filter(|&i| self.stats[i] > 0)
+            .take(h.saturating_sub(13) as usize)
+            .collect()
+    }
     pub fn chrome(&mut self, f: &mut Frame, grid: Grid) {
         let l = self.old.look;
         let h = grid.top;
@@ -346,7 +368,11 @@ impl Deck<'_> {
             l.t("1 导航", "1 Navigate"),
             self.view.zone == Zone::Nav,
         );
-        let start = offset(self.nav, PAGES.len(), inside.height as usize);
+        let start = offset(
+            self.nav.min(PAGES.len() - 1),
+            PAGES.len(),
+            inside.height as usize,
+        );
         for (pos, page) in PAGES
             .iter()
             .enumerate()
@@ -390,28 +416,29 @@ impl Deck<'_> {
             self.hit(part(inside, 0, y, inside.width, 1), Hit::Navigate(*page));
         }
         if inside.height >= 13 {
-            let names = [
-                l.t("档案", "Records"),
-                l.t("问题", "Studies"),
-                l.t("原件", "Files"),
-                l.t("成果", "Works"),
-                l.t("暂停", "Paused"),
-            ];
             cell(f, inside, 1, 10, inside.width, "WORKSPACE", l.ice());
             let mut y = 11;
-            for (n, label) in self.stats.iter().zip(names) {
-                if *n > 0 {
-                    cell(
-                        f,
-                        inside,
-                        0,
-                        y,
-                        inside.width,
-                        &format!("{n:>6} {label}"),
-                        l.soft(),
-                    );
-                    y += 1;
+            for (at, i) in self.visible_stats().into_iter().enumerate() {
+                let n = self.stats[i];
+                let label = stat_name(l, i);
+                let on = self.view.zone == Zone::Nav && self.nav == PAGES.len() + at;
+                if on {
+                    line(f, inside, y, l.selected());
                 }
+                cell(
+                    f,
+                    inside,
+                    0,
+                    y,
+                    inside.width,
+                    &format!("{n:>6} {label}"),
+                    if on { l.selected() } else { l.soft() },
+                );
+                self.hit(
+                    part(inside, 0, y, inside.width, 1),
+                    Hit::Act(Action::Stat(i)),
+                );
+                y += 1;
             }
             if self.old.featured.is_some() && y + 1 < inside.height {
                 let title = self.old.section_name(Section::Highlights).to_owned();

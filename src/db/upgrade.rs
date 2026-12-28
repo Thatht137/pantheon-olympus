@@ -129,6 +129,8 @@ fn digest(db: &Connection, from: usize) -> Result<Vec<(String, u64, Vec<u8>)>> {
         "material_groups material_fields material_files material_changes showcase",
         "questions review_sources revisit_clues attempts attempt_drafts link_notes",
         "project_devices task_definitions task_runs root_boundaries",
+        "activity_reads project_inventory git_snapshot",
+        "project_favorites reading_positions",
     ];
     for table in groups
         .iter()

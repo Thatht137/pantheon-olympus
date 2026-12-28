@@ -193,7 +193,7 @@ fn real_files_note_search_back_restart() {
     let mut deck = dashboard(&db);
     press(&mut deck, Key::Enter);
     assert_eq!(deck.view.docs.len(), 4);
-    for _ in 0..project::BUTTONS + 2 {
+    for _ in 0..3 {
         press(&mut deck, Key::Down);
     }
     assert_eq!(deck.doc().unwrap()["title"], "03.txt");
@@ -600,10 +600,10 @@ fn managed_job_from_project_to_log_and_back() -> Result<()> {
         press(&mut deck, Key::Enter);
         assert_eq!(deck.view.page, Page::Projects);
         if mouse {
-            click_hit(&mut deck, Hit::Select(Zone::Main, 5));
+            click_hit(&mut deck, Hit::Select(Zone::Main, 4));
         } else {
-            for _ in 0..5 {
-                press(&mut deck, Key::Down)
+            for _ in 0..4 {
+                press(&mut deck, Key::Right)
             }
             press(&mut deck, Key::Enter);
         }
@@ -659,7 +659,24 @@ fn managed_job_from_project_to_log_and_back() -> Result<()> {
         assert!(view.contains("已暂停"));
         assert!(view.contains("OLY-RUN-READY"));
         assert!(!view.contains("[已遮盖]"));
+        press(&mut deck, Key::Char(']'));
+        assert!(render(&mut deck, 136, 31).contains("采样 02"));
         press(&mut deck, Key::Esc);
+        for key in ['w', 'b', 'e', 'b'] {
+            press(&mut deck, Key::Char(key));
+        }
+        let log = render(&mut deck, 136, 31);
+        assert!(
+            log.contains("ERROR: 超量程")
+                && log.contains("采样 03")
+                && !log.contains("only-synthetic")
+        );
+        snapshot("log-jumps", &log);
+        let error = deck.view.scroll;
+        press(&mut deck, Key::Char('['));
+        assert_eq!(deck.view.scroll + 2, error);
+        press(&mut deck, Key::Char(']'));
+        assert_eq!(deck.view.scroll, error);
         press(&mut deck, Key::Esc);
         assert!(render(&mut deck, 136, 31).contains("确定身份"));
         press(&mut deck, Key::Esc);
@@ -1093,7 +1110,7 @@ fn parent_inventory_resumes_old_documents_and_does_not_steal_focus() -> Result<(
         .all(|r| field(r, "title").starts_with("信号")));
     assert_eq!(d.doc().unwrap()["path"], anchor);
     press(&mut d, Key::Home);
-    press(&mut d, Key::Down);
+    press(&mut d, Key::Right);
     d.refresh()?;
     assert_eq!(d.view.side, 1);
     db.execute("DELETE FROM inventory_items WHERE title='信号0.txt'", [])?;
@@ -1107,6 +1124,18 @@ fn parent_inventory_resumes_old_documents_and_does_not_steal_focus() -> Result<(
     press(&mut d, Key::Enter);
     assert_eq!(d.doc().unwrap()["title"], "信号183.txt");
     assert_eq!(d.current()["anchor"], d.doc().unwrap()["path"]);
+    let old = a.join("信号1.txt");
+    let old = old.to_str().unwrap();
+    let prior = d.current()["anchor"].clone();
+    press(&mut d, Key::Char('/'));
+    input(&mut d, "信号1.txt");
+    press(&mut d, Key::Enter);
+    assert_eq!(d.doc().unwrap()["path"], old);
+    press(&mut d, Key::Char('w'));
+    assert_eq!(d.current()["anchor"], prior);
+    assert_eq!(ws::docs(&db, "proj0", "")?[0]["path"], old);
+    db.execute("DELETE FROM inventory_sources", [])?;
+    assert!(ws::docs(&db, "proj0", "")?.is_empty());
     Ok(())
 }
 
@@ -1300,5 +1329,403 @@ fn activities_reopen_the_selected_document_and_keep_the_feed() -> Result<()> {
     assert_eq!(d.events.len(), 3);
     press(&mut d, Key::Tab);
     assert_eq!(d.events.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn project_workset_keeps_stop_and_pin_order() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("光路");
+    fs::create_dir(&dir)?;
+    for i in 1..=30 {
+        fs::write(dir.join(format!("{i:02}.md")), format!("第{i}份记录"))?;
+    }
+    let db = fixture(0);
+    crate::register(&db, &dir)?;
+    files::scan(&db, &AtomicBool::new(false), |_| {})?;
+    let mut d = dashboard(&db);
+    press(&mut d, Key::Enter);
+    let frame = render(&mut d, 136, 31);
+    assert!(frame.contains("22.md") && !frame.contains("23.md"));
+    assert!(frame
+        .lines()
+        .any(|l| l.contains("继续") && l.contains("更多")));
+    for key in [Key::Down, Key::Enter, Key::Esc, Key::End, Key::Char('w')] {
+        press(&mut d, key);
+    }
+    assert_eq!(d.doc().unwrap()["title"], "30.md");
+    assert_eq!(d.view.side, project::BUTTONS);
+    press(&mut d, Key::End);
+    press(&mut d, Key::Char('w'));
+    assert_eq!(d.view.side, project::BUTTONS + 1);
+    press(&mut d, Key::Char('['));
+    assert_eq!(d.view.side, project::BUTTONS);
+    assert_eq!(d.doc().unwrap()["title"], "29.md");
+    let other = tmp.path().join("另一项");
+    fs::create_dir(&other)?;
+    crate::register(&db, &other)?;
+    d.refresh()?;
+    for key in [Key::Char('1'), Key::Down, Key::Up, Key::Enter] {
+        press(&mut d, key);
+    }
+    assert_eq!(d.doc().unwrap()["title"], "29.md");
+    assert!(field(d.current(), "anchor").ends_with("01.md"));
+    for (w, h) in SIZES.into_iter().chain([(45, 18), (22, 9)]) {
+        let frame = render(&mut d, w, h);
+        assert!(frame.contains("29.md"), "{w} {h} {frame}");
+        snapshot(&format!("workset-{w}x{h}"), &frame);
+    }
+    let mut next = dashboard(&db);
+    press(&mut next, Key::Enter);
+    assert_eq!(next.view.docs[0]["title"], "29.md");
+    assert_eq!(next.view.docs[1]["title"], "30.md");
+    assert_eq!(next.view.docs.len(), 30);
+    assert_eq!(next.doc().unwrap()["title"], "01.md");
+    press(&mut next, Key::Up);
+    press(&mut next, Key::Char('w'));
+    assert_eq!(next.doc().unwrap()["title"], "30.md");
+    assert!(next.doc().unwrap()["favorite"].is_null());
+    assert_eq!(next.view.docs[0]["title"], "29.md");
+    assert_eq!(
+        ws::events(&db)?
+            .iter()
+            .filter(|x| x["source"] == "OPEN")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn two_projects_resume_each_document_without_launching_anything() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = fixture(0);
+    let mut ids = vec![];
+    for name in ["原型", "测量"] {
+        let root = dir.path().join(name);
+        fs::create_dir(&root)?;
+        fs::write(
+            root.join("步骤.md"),
+            (0..90)
+                .map(|i| format!("{name} 第{i}步\n"))
+                .collect::<String>(),
+        )?;
+        let p = crate::register(&db, &root)?;
+        ids.push(field(&p, "id").to_string());
+    }
+    files::scan(&db, &AtomicBool::new(false), |_| {})?;
+    let mut d = dashboard(&db);
+    for (i, id) in ids.iter().enumerate() {
+        d.project_page(id)?;
+        press(&mut d, Key::Down);
+        press(&mut d, Key::Char('w'));
+        press(&mut d, Key::Enter);
+        for _ in 0..(i + 1) * 5 {
+            press(&mut d, Key::Down);
+        }
+        render(&mut d, 136, 31);
+        press(&mut d, Key::Esc);
+    }
+    drop(d);
+    let mut d = dashboard(&db);
+    for i in [0, 1, 0, 1] {
+        press(&mut d, Key::Char('h'));
+        assert_eq!(d.view.page, Page::Detail);
+        assert_eq!(d.current()["project"], ids[i]);
+        assert_eq!(d.view.body_scroll, (i + 1) * 5);
+        assert_eq!(d.stack.len(), 2);
+        assert_eq!(d.control.runner.busy(), 0);
+    }
+    press(&mut d, Key::Esc);
+    fs::write(dir.path().join("原型").join("步骤.md"), "替换后的版本")?;
+    files::scan(&db, &AtomicBool::new(false), |_| {})?;
+    press(&mut d, Key::Char('h'));
+    assert_eq!(d.view.body_scroll, 0);
+    assert_eq!(d.current()["snippet"], "替换后的版本");
+    d.direct(Action::ConfirmClear)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM reading_positions", [], |r| r
+            .get::<_, usize>(0))?,
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM project_favorites", [], |r| r
+            .get::<_, usize>(0))?,
+        2
+    );
+    assert!(ws::workset::previous(&db, "")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn indexed_context_keeps_real_line_and_separate_copies() -> Result<()> {
+    let (db, tmp, _, plan) = crate::materials::tests::file_batch()?;
+    let mut deck = dashboard(&db);
+    deck.find("SB25".into(), false)?;
+    let case = deck.view.rows.iter().position(|r| r["case"] == 1).unwrap();
+    deck.view.pos = case;
+    deck.select_result()?;
+    let data = &deck.view.preview.data;
+    assert_eq!(data.hit, Some(2));
+    assert_eq!(data.paths.len(), 3);
+    assert_eq!(data.lines[0], "获奖结果");
+    assert!(data.lines[2].contains("SB25"));
+    let frame = render(&mut deck, 136, 31);
+    assert!(frame.contains("第 3 行") && frame.contains("copy.bmp"));
+    assert!(!frame.contains(&tmp.path().display().to_string()));
+    snapshot("source-context", &frame);
+    press(&mut deck, Key::Char('d'));
+    let mut originals = vec![];
+    for _ in 0..3 {
+        let p = &deck.view.preview;
+        let file = &p.data.paths[p.index];
+        originals.push(field(file, "path").to_owned());
+        let _ = files::attached_path(&db, field(file, "file_id"), false, field(file, "path"))?;
+        press(&mut deck, Key::Down);
+    }
+    originals.dedup();
+    assert_eq!(originals.len(), 3);
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.view.page, Page::Search);
+    assert_eq!(deck.view.zone, Zone::Main);
+    assert_eq!(deck.view.pos, case);
+    assert!(ws::last(&db)?.is_none());
+    db.execute(
+        "UPDATE files SET body='变更' WHERE id=?",
+        [field(&plan, "source")],
+    )?;
+    deck.select_result()?;
+    assert!(deck.view.preview.data.lines.is_empty());
+    Ok(())
+}
+
+#[test]
+fn search_uses_current_index_and_reader_goes_beyond_preview() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("记录");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("步骤.md"),
+        format!(
+            "{}{}\n末行 \n",
+            "对照\n".repeat(1150),
+            "背景".repeat(540) + "sb25"
+        ),
+    )?;
+    let db = fixture(0);
+    crate::register(&db, &root)?;
+    files::scan(&db, &AtomicBool::new(false), |_| {})?;
+    let mut deck = dashboard(&db);
+    press(&mut deck, Key::Enter);
+    press(&mut deck, Key::Down);
+    press(&mut deck, Key::Enter);
+    press(&mut deck, Key::End);
+    assert!(render(&mut deck, 136, 31).contains("末行"));
+    press(&mut deck, Key::Esc);
+    press(&mut deck, Key::Enter);
+    assert!(render(&mut deck, 136, 31).contains("末行"));
+    press(&mut deck, Key::Esc);
+    deck.find("sb25".into(), false)?;
+    assert_eq!(deck.view.preview.data.hit, Some(1150));
+    assert!(deck.view.preview.data.lines[3].contains("sb25"));
+    db.execute("UPDATE locations SET state='missing'", [])?;
+    deck.select_result()?;
+    assert!(deck.view.preview.data.lines.is_empty());
+    Ok(())
+}
+
+#[test]
+fn workspace_figures_preserve_scope_and_return_to_same_project() -> Result<()> {
+    let db = fixture(202);
+    db.execute_batch("UPDATE records SET status='paused' WHERE id='proj0';
+        INSERT INTO records(id,title,kind,status) VALUES('e','停下的测量','experiment','paused'),('a','旧课题','study','archived');")?;
+    let mut deck = dashboard(&db);
+    assert_eq!(deck.stats, [203, 1, 0, 0, 2]);
+    press(&mut deck, Key::Down);
+    let project = deck.id().to_owned();
+    click_hit(&mut deck, Hit::Act(Action::Stat(4)));
+    assert_eq!(deck.view.rows.len(), 2);
+    assert!(deck.view.rows.iter().all(|r| r["status"] == "paused"));
+    let frame = render(&mut deck, 136, 31);
+    assert!(frame.contains("停下的测量") && !frame.contains("旧课题"));
+    snapshot("paused-records", &frame);
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.id(), project);
+    render(&mut deck, 136, 31);
+    for k in [Key::Char('1'), Key::End, Key::Enter] {
+        press(&mut deck, k);
+    }
+    assert_eq!(deck.view.stat, Some(4));
+    press(&mut deck, Key::Esc);
+    deck.direct(Action::Stat(0))?;
+    press(&mut deck, Key::End);
+    assert_eq!(deck.view.start, 200);
+    assert!(render(&mut deck, 136, 31).contains("203/203"));
+    for _ in 0..3 {
+        press(&mut deck, Key::Up);
+    }
+    assert_eq!(deck.view.start, 0);
+    assert_eq!(deck.view.pos, 199);
+    Ok(())
+}
+
+#[test]
+fn original_count_matches_inventory_and_all_copies() -> Result<()> {
+    let (db, temp, _, _) = crate::materials::tests::file_batch()?;
+    let before = ws::stat_rows(&db, 2, 0)?;
+    assert_eq!(before.len(), 3);
+    assert_eq!(before.len(), ws::stats(&db)?[2]);
+    let root = temp.path().join("Documents");
+    files::inventory::index(&db, &root, &AtomicBool::new(false))?;
+    let after = ws::stat_rows(&db, 2, 0)?;
+    assert_eq!(after.len(), 3);
+    assert_eq!(after.len(), ws::stats(&db)?[2]);
+    assert!(after.iter().all(|r| r["item_id"].is_number()));
+    let mut deck = dashboard(&db);
+    click_hit(&mut deck, Hit::Act(Action::Stat(2)));
+    press(&mut deck, Key::Down);
+    let path = deck.current()["path"].clone();
+    press(&mut deck, Key::Enter);
+    assert_eq!(deck.current()["path"], path);
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.current()["path"], path);
+    Ok(())
+}
+
+#[test]
+fn library_filter_keeps_only_indexed_descendants_and_restores_focus() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path().join("归档");
+    let dir = root.join("光路");
+    for name in [
+        "光路/复测/甲/步骤.MD",
+        "光路/复测/乙/步骤.md",
+        "光路/初测/光源.txt",
+        "光路2/错误步骤.md",
+    ] {
+        let p = root.join(name);
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(p, name)?;
+    }
+    let db = fixture(0);
+    files::add_root(&db, &root, None)?;
+    files::scan(&db, &AtomicBool::new(false), |_| {})?;
+    files::inventory::index(&db, &root, &AtomicBool::new(false))?;
+    fs::write(dir.join("尚未清点的步骤.md"), "不在索引")?;
+    let mut d = dashboard(&db);
+    d.navigate(Page::Library)?;
+    assert_eq!(d.current()["path"], json!(dir));
+    press(&mut d, Key::Enter);
+    press(&mut d, Key::Down);
+    let path = d.current()["path"].clone();
+    press(&mut d, Key::Char('/'));
+    input(&mut d, "步骤.md");
+    let frame = render(&mut d, 136, 31);
+    snapshot("library-filter", &frame);
+    assert_eq!(d.view.rows.len(), 5, "{frame}");
+    assert_eq!(d.current()["depth"], 2);
+    assert!(d
+        .view
+        .rows
+        .iter()
+        .all(|r| r["kind"] == "directory" || r["file_id"].is_string()));
+    assert!(!frame.contains("光源") && !frame.contains("错误步骤"));
+    press(&mut d, Key::End);
+    press(&mut d, Key::Esc);
+    assert_eq!(d.current()["path"], path);
+    assert_eq!(d.view.shelf.folder, dir.to_str().unwrap());
+    assert!(d.view.query.is_empty());
+    assert!(ws::last(&db)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn palace_mentions_are_quoted_and_confirmed_individually() -> Result<()> {
+    let db = fixture(0);
+    db.execute_batch(
+        "INSERT INTO records(id,kind,title,summary) VALUES
+        ('core','idea','重复脉冲','A17'),
+        ('n1','experiment','复测','原始报告。复测中发现重复脉冲。下一段'),
+        ('n2','note','参数','校对 a17 的步长。'),
+        ('n3','study','另一台','A170 的结果'),
+        ('n4','note','已有关系','重复脉冲'),
+        ('n5','note','还有关系','A17');
+        INSERT INTO aliases VALUES('core','A17');",
+    )?;
+    crate::memory::add_link(&db, "core", "n4", "来源", "记录")?;
+    crate::memory::add_link(&db, "n5", "core", "线索", "记录")?;
+    let mut deck = dashboard(&db);
+    deck.recall_page(Page::Palace, Some("core"))?;
+    press(&mut deck, Key::Char('w'));
+    assert_eq!(deck.view.docs.len(), 2);
+    assert_eq!(deck.view.docs[0]["basis"], "复测中发现重复脉冲。");
+    assert_eq!(deck.view.docs[1]["mention"], "a17");
+    let frame = render(&mut deck, 136, 31);
+    assert!(frame.contains("提到这里") && frame.contains("复测中发现重复脉冲。"));
+    snapshot("palace-mentions", &frame);
+    press(&mut deck, Key::Enter);
+    assert_eq!(deck.id(), "n1");
+    press(&mut deck, Key::Esc);
+    assert_eq!(deck.id(), "core");
+    for confirm in [false, true] {
+        press(&mut deck, Key::Char('l'));
+        input(&mut deck, "验证");
+        if confirm {
+            confirm_choice(&mut deck, false)
+        } else {
+            press(&mut deck, Key::Esc)
+        }
+        assert_eq!(
+            crate::memory::mentions(&db, "core")?.len(),
+            if confirm { 1 } else { 2 }
+        );
+    }
+    assert_eq!(
+        crate::memory::adjacent(&db, "core", false, "验证")?[0]["basis"],
+        "复测中发现重复脉冲。"
+    );
+    let frame = render(&mut deck, 136, 31);
+    assert_eq!(frame.matches("复测中发现重复脉冲。").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn move_and_undo_keep_favorite_and_stop_in_same_root() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("光源");
+    fs::create_dir(&root)?;
+    let a = root.join("初测.txt");
+    let b = root.join("复测.txt");
+    fs::write(&a, "灯丝光谱\n".repeat(80))?;
+    let db = fixture(0);
+    let p = crate::register(&db, &root)?;
+    files::scan(&db, &AtomicBool::new(false), |_| {})?;
+    let id = field(&p, "id");
+    let mut d = dashboard(&db);
+    for k in [
+        Key::Enter,
+        Key::Down,
+        Key::Char('w'),
+        Key::Enter,
+        Key::Down,
+        Key::Down,
+        Key::Esc,
+    ] {
+        press(&mut d, k);
+    }
+    let moved = files::execute(&db, &files::preview_move(&db, &a, &b)?)?;
+    for file in [&b, &a] {
+        if file == &a {
+            files::execute(&db, &files::preview_undo(&db, field(&moved, "id"))?)?;
+        }
+        let docs = ws::docs(&db, id, "")?;
+        assert_eq!(docs[0]["path"], json!(file));
+        assert!(docs[0]["favorite"].is_number());
+        let mut resumed = dashboard(&db);
+        assert_eq!(resumed.current()["anchor"], json!(file));
+        press(&mut resumed, Key::Enter);
+        press(&mut resumed, Key::Enter);
+        assert_eq!(resumed.view.body_scroll, 2);
+    }
     Ok(())
 }

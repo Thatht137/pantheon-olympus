@@ -38,6 +38,7 @@ fn synthetic_workload() {
     {
         return;
     }
+    println!("采样 01\n[WARN] 波动\n采样 02\nERROR: 超量程\n采样 03");
     println!("OLY-RUN-READY");
     println!("password=only-synthetic");
     fs::write("execution-marker.txt", b"one").unwrap();

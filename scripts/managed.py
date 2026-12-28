@@ -29,7 +29,7 @@ sys.stdin.readline()
     down, right, home = b"\x1b[B", b"\x1b[C", b"\x1b[H"
     job = json.dumps(["-I", "-u", "-B", str(task)]).encode()
     program = str(Path(sys.executable).resolve(strict=True)).encode()
-    start = [(b"OLYMPUS", b"\r"), (b"PROJECTS", home + down * 5 + b"\r")]
+    start = [(b"OLYMPUS", b"\r"), (b"PROJECTS", home + right * 4 + b"\r")]
     terminal(env, args, [
         *start, (b"", b"\r\r"), (b"Task name", b"Measurement\r\r"),
         (b"", program + b"\r\r"), (b"Arguments", job + b"\r"),
