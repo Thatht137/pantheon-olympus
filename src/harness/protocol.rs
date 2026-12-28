@@ -13,12 +13,17 @@ fn tools() -> Value {
             "type":"object","properties":{"query":{"type":"string","maxLength":200},
             "limit":{"type":"integer","minimum":1,"maximum":25,"default":10}},"additionalProperties":false},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}},
-        {"name":"olympus_propose","description":"为本次领取的单条材料提交一项待审建议。档案可加标签、别名、笔记或关联，单个文件或一组文件可新建分类档案或关联到另一档案。value 填内容、名称、关系或归档理由。每个 ticket 限一条。","inputSchema":{
+        {"name":"olympus_propose","description":"为本次领取的单条材料提交一项待审建议。档案可加标签、别名、笔记或关联，单个文件或一组文件可新建分类档案或关联到另一档案。value 填内容、名称、关系或归档理由。organize 可将同一批文件分到不同档案，按领取顺序从 1 编号，不确定的文件留空。每个 ticket 限一条。","inputSchema":{
             "type":"object","properties":{
                 "ticket":{"type":"string","description":"来源材料的 ticket"},
-                "action":{"type":"string","enum":["tag","alias","note","link","classify","attach"]},
+                "action":{"type":"string","enum":["tag","alias","note","link","classify","organize","attach"]},
                 "value":{"type":"string","minLength":1,"maxLength":160},
-                "category":{"type":"string","description":"classify 使用","enum":["study","book","reading","exhibit","map","note","idea"]},
+                "category":{"type":"string","description":"classify 使用","enum":["study","experiment","book","reading","exhibit","map","note","idea"]},
+                "groups":{"type":"array","minItems":1,"maxItems":25,"items":{"type":"object",
+                    "properties":{"category":{"type":"string","enum":["study","experiment","book","reading","exhibit","map","note","idea"]},
+                    "title":{"type":"string","minLength":1,"maxLength":160},
+                    "files":{"type":"array","minItems":1,"maxItems":25,"uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":25}}},
+                    "required":["category","title","files"],"additionalProperties":false}},
                 "to":{"type":"string","description":"link 或 attach 的目标档案 ticket"}
             },"required":["ticket","action","value"],"additionalProperties":false},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}

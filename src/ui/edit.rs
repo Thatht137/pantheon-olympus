@@ -299,6 +299,7 @@ impl App<'_> {
             Register => self.prompt(Input::Register),
             Root => self.prompt(Input::Root),
             Remove => {
+                self.stats()?;
                 let items = self
                     .roots
                     .iter()
@@ -311,8 +312,8 @@ impl App<'_> {
                 vec![
                     path,
                     l.t(
-                        "移除该目录的索引。原件和已有备份保留。",
-                        "Remove this directory's index. Originals and prior backups remain.",
+                        "移除该目录的索引。失去全部来源的引用只保留摘要与字段，原件和已有备份保留。",
+                        "Remove this directory's index. Orphaned citations keep only their summaries and fields. Originals and backups remain.",
                     )
                     .into(),
                 ],
@@ -489,9 +490,42 @@ impl App<'_> {
                 "Skip credentials, VCS internals, caches, databases, workspaces and links.",
             )
             .into()];
+        lines.push(
+            l.t(
+                "跳过离线占位文件和 .olympusignore 目录。",
+                "Skip offline placeholders and .olympusignore directories.",
+            )
+            .into(),
+        );
+        if matches!(action, Confirm::Register(_)) {
+            lines.push(
+                l.t(
+                    "只清点文件名、大小和时间，窗口开启时更新。",
+                    "Track file names, sizes and times while Olympus is open.",
+                )
+                .into(),
+            );
+        } else if matches!(action, Confirm::Scan(_)) {
+            lines.push(l.t("核对文件内容并索引 1 MiB 内的 UTF-8 文本。OCR 与 Git 单独授权。","Hash files and index UTF-8 text up to 1 MiB. OCR and Git need separate approval.").into());
+        }
         for p in previews.as_array().into_iter().flatten() {
             lines.push(String::new());
             lines.push(field(p, "path").into());
+            if matches!(action, Confirm::Register(_)) {
+                lines.push(format!("{}  {}", l.t("项目", "Project"), field(p, "name")));
+                for other in array(p, "projects") {
+                    let relation = match field(other, "relation") {
+                        "parent" => l.t("上级项目", "Parent"),
+                        "child" => l.t("独立子项目", "Nested project"),
+                        _ => l.t("已登记", "Already registered"),
+                    };
+                    lines.push(format!(
+                        "{relation}  {}    {}",
+                        field(other, "title"),
+                        field(other, "path")
+                    ));
+                }
+            }
             if p["unavailable"] == true {
                 lines.push(
                     l.t(
@@ -572,6 +606,16 @@ impl App<'_> {
                 self.message = l.t("已移出", "Removed").into();
                 return Ok(());
             }
+            Confirm::Draft(plan, accept) => {
+                ensure!(plan["id"] == id, "分组已变化");
+                id = crate::catalog::drafts::decide(self.db, &plan, accept)?.unwrap_or_default();
+                self.message = if accept {
+                    l.t("已采纳", "Accepted")
+                } else {
+                    l.t("已放弃", "Dismissed")
+                }
+                .into();
+            }
             Confirm::Proposal(plan) => {
                 crate::harness::apply(self.db, &plan)?;
                 self.message = l.t("已采纳", "Accepted").into();
@@ -598,16 +642,25 @@ impl App<'_> {
             Confirm::Snapshot(path) => return self.work_on(super::assist::Request::Snapshot(path)),
             Confirm::ClearText(data) => {
                 files::extract::clear(self.db, &data)?;
-                self.message = l.t("已清除识别索引", "Extracted text cleared").into();
+                self.message = l.t("已清除正文缓存", "Text cache cleared").into();
             }
             Confirm::Register(path) => {
-                let data = crate::register(self.db, Path::new(&path))?;
-                self.message = l
-                    .t(
-                        "已登记。按 s 预览扫描范围。",
-                        "Registered. Press s to review scan scope.",
+                let data = crate::register_path(self.db, Path::new(&path), None, true)?;
+                let auto = files::inventory::watch::enabled(self.db)?;
+                self.message = if data["metadata"] != true {
+                    l.t(
+                        "已登记，沿用现有清点范围",
+                        "Registered. Existing inventory scope retained.",
                     )
-                    .into();
+                } else if auto {
+                    if self.db.path().is_some_and(|p| !p.is_empty()) {
+                        self.sync_files()?;
+                    }
+                    l.t("已登记", "Registered")
+                } else {
+                    l.t("已登记，手动更新", "Registered. Manual updates.")
+                }
+                .into();
                 self.section = Section::Home;
                 self.nav = 0;
                 self.query.clear();

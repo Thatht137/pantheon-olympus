@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader};
 pub(super) const PROCESS_SOURCE: &str = "Linux /proc/stat /proc/meminfo /proc/PID/stat";
 pub(super) const DEVICE_SOURCE: &str = "Linux /proc/cpuinfo /proc/meminfo statvfs";
 
-fn cpu(text: &str) -> Result<Cpu> {
+pub(super) fn cpu(text: &str) -> Result<Cpu> {
     let first = text.lines().next().context("缺少 CPU 数据")?;
     let mut values = first.split_ascii_whitespace();
     ensure!(values.next() == Some("cpu"), "CPU 数据格式异常");

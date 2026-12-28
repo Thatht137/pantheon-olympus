@@ -1,3 +1,4 @@
+pub mod drafts;
 mod edit;
 mod report;
 #[cfg(test)]
@@ -16,7 +17,7 @@ use serde_json::{json, Value};
 const RECORD: &str =
     "r.id, r.kind, r.title, r.summary, r.status, r.number, r.version, r.prefix, r.privacy";
 
-fn rows(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
+pub(crate) fn rows(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
     let mut stmt = db.prepare_cached(sql)?;
     let keys: Vec<_> = stmt.column_names().into_iter().map(str::to_owned).collect();
     let mut cursor = stmt.query(args)?;

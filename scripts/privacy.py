@@ -112,12 +112,12 @@ def check(binary, out, base):
             run(workspace, "export", "--format", fmt)
     if sys.platform == "linux":
         from terminal import terminal
-        screen = terminal(env, [str(binary), "--demo", "--lang", "en"], [
+        screen = terminal(env, [str(binary), "--demo", "--classic", "--lang", "en"], [
             (b"OLYMPUS", b"\x1bOQ"), ("🖼️".encode(), b"\x1bOQ"),
             (b"Time", b"\x1bOQ"), (b"Grap", b"q"),
         ], cols=132)
         audit("demo screen", screen)
-        tools = terminal(env, [str(binary), "--demo", "--lang", "en"], [
+        tools = terminal(env, [str(binary), "--demo", "--classic", "--lang", "en"], [
             (b"demo", b"\x1bOS"), (b"CPU", b"2"), (b"main", b"3"), (b"", b"4"),
             (b"", b"5"), (b"", b"6"), (b"example.org", b"7"),
             (b"001.bmp", b"q"),

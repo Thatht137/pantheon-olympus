@@ -74,6 +74,7 @@ pub(super) enum Section {
     Museum,
     Palace,
     Timeline,
+    Recent,
     Tools,
     Archived,
     Settings,
@@ -103,6 +104,7 @@ impl Section {
             Self::Museum => icons::TEMPLE,
             Self::Palace => icons::BRAIN,
             Self::Timeline => icons::CLOCK,
+            Self::Recent => icons::CALENDAR,
             Self::Tools => icons::MONITOR,
             Self::Archived => icons::CABINET,
             Self::Settings => icons::GEAR,
@@ -119,6 +121,7 @@ impl Section {
             Self::Museum => l.t("博物馆", "Museum"),
             Self::Palace => l.t("思想宫殿", "Mind palace"),
             Self::Timeline => l.t("时间线", "Timeline"),
+            Self::Recent => l.t("最近更新", "Recent"),
             Self::Tools => l.t("监控", "Monitor"),
             Self::Archived => l.t("归档", "Archive"),
             Self::Settings => l.t("设置", "Settings"),
@@ -183,6 +186,10 @@ pub(super) struct App<'a> {
     pub query: String,
     pub overlay: Overlay,
     pub message: String,
+    pub since: Option<files::inventory::Since>,
+    classic: bool,
+    pub popup: super::view::Popup,
+    pub watch: Option<files::inventory::watch::Watch>,
     pub job: Option<Job>,
     pub worker: Option<super::assist::Worker>,
     pub desk: Option<super::desk::Desk>,
@@ -208,6 +215,9 @@ impl Drop for App<'_> {
 
 impl<'a> App<'a> {
     pub fn new(db: &'a Connection, name: &'a str, look: Look) -> Result<Self> {
+        Self::prepare(db, name, look, true)
+    }
+    pub fn prepare(db: &'a Connection, name: &'a str, look: Look, eager: bool) -> Result<Self> {
         let mut app = Self {
             db,
             name,
@@ -225,6 +235,10 @@ impl<'a> App<'a> {
             query: String::new(),
             overlay: Overlay::None,
             message: String::new(),
+            since: (!eager && name != "demo").then(files::inventory::Since::begin),
+            classic: eager,
+            popup: super::view::Popup::new(eager),
+            watch: None,
             job: None,
             worker: None,
             desk: None,
@@ -236,6 +250,15 @@ impl<'a> App<'a> {
             return_to: None,
         };
         if !app.demo() {
+            if db
+                .prepare("SELECT 1 FROM inventory_sources LIMIT 1")?
+                .exists([])?
+            {
+                app.sections.insert(7, Section::Recent);
+            }
+            if files::inventory::watch::enabled(db)? && db.path().is_some_and(|p| !p.is_empty()) {
+                app.watch = Some(files::inventory::watch::Watch::start(name, true)?);
+            }
             app.featured = db
                 .query_row(
                     "SELECT h.record_id,h.caption,r.title FROM highlights h
@@ -247,6 +270,9 @@ impl<'a> App<'a> {
             if app.featured.is_some() {
                 app.sections.insert(1, Section::Highlights);
             }
+        }
+        if !eager {
+            return Ok(app);
         }
         app.stats()?;
         app.refresh("")?;
@@ -278,9 +304,7 @@ impl<'a> App<'a> {
     pub fn shelf(&self) -> bool {
         !self.demo()
             && match self.section {
-                Section::Home => {
-                    self.featured.is_some() && self.lens == Lens::Tree && self.query.is_empty()
-                }
+                Section::Home => self.featured.is_some() && self.lens == Lens::Tree,
                 Section::Highlights
                 | Section::Projects
                 | Section::Research
@@ -336,6 +360,23 @@ impl<'a> App<'a> {
             Value::Array(rows) => rows,
             _ => vec![],
         };
+        if self.shelf()
+            && matches!(
+                self.section,
+                Section::Home
+                    | Section::Research
+                    | Section::Library
+                    | Section::Museum
+                    | Section::Palace
+            )
+        {
+            let groups = catalog::drafts::groups(self.db, &self.query)?;
+            if self.section == Section::Home && self.query.is_empty() {
+                self.rows.extend(groups.into_iter().take(6));
+            } else {
+                self.rows.extend(groups);
+            }
+        }
         if self.lens != Lens::Graph {
             let shelf = self.shelf();
             let section = self.section;
@@ -404,7 +445,11 @@ impl<'a> App<'a> {
         self.pos = pos.min(self.rows.len().saturating_sub(1));
         self.scroll = 0;
         self.record = if let Some(row) = self.rows.get(self.pos) {
-            catalog::get_record(self.db, field(row, "id"))?
+            if row["suggestion"] == 1 {
+                catalog::drafts::detail(self.db, row)?
+            } else {
+                catalog::get_record(self.db, field(row, "id"))?
+            }
         } else {
             if self.focus == Focus::Detail {
                 self.focus = Focus::Results;
@@ -415,6 +460,9 @@ impl<'a> App<'a> {
     }
 
     pub fn navigate(&mut self, section: Section) -> Result<()> {
+        if section == Section::Recent {
+            return self.open_recent();
+        }
         if section == Section::Tools {
             return self.open_desk(super::desk::Page::Processes);
         }
@@ -550,7 +598,58 @@ impl<'a> App<'a> {
         Ok(())
     }
 
+    pub fn sync_files(&mut self) -> Result<()> {
+        if self.demo() {
+            return Ok(());
+        }
+        if self.db.path().is_none_or(str::is_empty) {
+            if let Some(desk) = &mut self.desk {
+                desk.refresh(self.db, self.name)?;
+            }
+        } else if let Some(w) = &self.watch {
+            w.refresh();
+        } else {
+            self.watch = Some(files::inventory::watch::Watch::start(
+                self.name,
+                files::inventory::watch::enabled(self.db)?,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn poll_files(&mut self) -> Result<()> {
+        let Some(w) = &mut self.watch else {
+            return Ok(());
+        };
+        if !matches!(self.overlay, Overlay::None) || self.desk.as_ref().is_some_and(|d| d.loading())
+        {
+            return Ok(());
+        }
+        let finished = w.finished();
+        let changed = w.changed.swap(false, Ordering::Acquire);
+        if !matches!(finished, Ok(false)) {
+            self.watch = None;
+        }
+        if changed {
+            if self.desk.as_mut().is_some_and(|d| d.merging()) {
+                self.merge_changes()?;
+            } else if let Some(desk) = &mut self.desk {
+                if desk.page == super::desk::Page::Files {
+                    desk.refresh_files(self.db, self.name)?;
+                }
+            }
+            if self.classic && self.section != Section::Settings && self.lens != Lens::Graph {
+                let selected = self.id().to_owned();
+                self.stats()?;
+                self.refresh(&selected)?;
+            }
+        }
+        finished?;
+        Ok(())
+    }
+
     pub fn tick(&mut self) -> Result<()> {
+        self.poll_files()?;
         if let Some(desk) = &mut self.desk {
             desk.tick();
         }
@@ -579,10 +678,12 @@ impl<'a> App<'a> {
             } else {
                 format!("{}  {}", l.t("扫描异常", "Issues"), result["errors"])
             };
-            self.stats()?;
-            if self.section != Section::Settings {
-                let selected = self.id().to_owned();
-                self.refresh(&selected)?;
+            if self.classic {
+                self.stats()?;
+                if self.section != Section::Settings {
+                    let selected = self.id().to_owned();
+                    self.refresh(&selected)?;
+                }
             }
         } else if job.stop.load(Ordering::Relaxed) {
             self.message = l.t("已取消预览。", "Preview cancelled.").into();
@@ -694,6 +795,7 @@ impl<'a> App<'a> {
         match code {
             Key::F(4) => self.open_desk(super::desk::Page::Processes)?,
             Key::F(5) => self.open_desk(super::desk::Page::Files)?,
+            Key::F(6) if !self.demo() => self.open_recent()?,
             Key::Char('f') => self.originals()?,
             Key::Char('g') if !self.demo() => self.command(Command::Handoff)?,
             Key::Char('I') if !self.demo() => self.command(Command::Model)?,

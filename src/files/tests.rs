@@ -338,3 +338,76 @@ fn nested_paths_and_links() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn projects_own_separate_subtrees() -> Result<()> {
+    for child_first in [true, false] {
+        let db = Connection::open_in_memory()?;
+        crate::db::migrate(&db)?;
+        db.execute("INSERT INTO settings VALUES('mode','local')", [])?;
+        let tmp = tempfile::tempdir()?;
+        let parent = tmp.path().join("parent");
+        let sub = parent.join("复测");
+        fs::create_dir_all(&sub)?;
+        let p = parent.join("a.txt");
+        let c = sub.join("b.txt");
+        fs::write(&p, "parent")?;
+        fs::write(&c, "child")?;
+        let (one, two) = if child_first {
+            (&sub, &parent)
+        } else {
+            (&parent, &sub)
+        };
+        let a = crate::register(&db, one)?;
+        refresh(&db)?;
+        let plan = preview_root(&db, two)?;
+        assert_eq!(plan["projects"][0]["title"], a["title"]);
+        let b = crate::register(&db, two)?;
+        assert_eq!(refresh(&db)?["processed"], 2);
+        assert_eq!(refresh(&db)?["unchanged"], 2);
+        for item in [&a, &b] {
+            let docs = crate::workspace::docs(&db, item["id"].as_str().unwrap(), "")?;
+            assert_eq!(docs.len(), 1);
+            assert!(
+                Path::new(docs[0]["path"].as_str().unwrap()).parent()
+                    == Some(Path::new(item["path"].as_str().unwrap()))
+            );
+        }
+        let child = if child_first { a } else { b };
+        remove_root(&db, child["root_id"].as_str().unwrap())?;
+        assert_eq!(refresh(&db)?["processed"], 1);
+        assert!(preview_move(&db, &p, &sub.join("test.txt")).is_err());
+        assert_eq!(fs::read(&c)?, b"child");
+    }
+    Ok(())
+}
+
+#[test]
+fn clearing_text_keeps_originals_and_revokes_related_grants() -> Result<()> {
+    let (_dir, db, root) = fixture()?;
+    let src = root.join("观测.txt");
+    let body = "复查合成观测台";
+    fs::write(&src, body)?;
+    fs::write(root.join("另一位置.txt"), body)?;
+    let cancel = AtomicBool::new(false);
+    scan(&db, &cancel, |_| {})?;
+    let id = field(&db, "SELECT id FROM files")?;
+    let before = extract::indexed(&db, &id, None)?;
+    db.execute("INSERT INTO handoffs(token,kind,target,digest,expires) VALUES('tx','text',?,'example',unixepoch()+900)",[&id])?;
+    assert!(extract::clear(&db, &before).is_err());
+    let plan = extract::indexed(&db, &id, None)?;
+    assert_eq!(plan["handoffs"], 1);
+    assert_eq!(extract::clear(&db, &plan)?["indexed"], false);
+    assert_eq!(count(&db, "SELECT count(*) FROM locations")?, 2);
+    assert_eq!(count(&db, "SELECT count(*) FROM handoffs")?, 0);
+    assert_eq!(field(&db, "SELECT body FROM files")?, "");
+    let root_id = field(&db, "SELECT id FROM roots")?;
+    db.execute("INSERT INTO review_sources(root_id) VALUES(?)", [&root_id])?;
+    scanner::scan_observed(&db, &cancel, |_| {}, Some(&root_id))?;
+    assert_eq!(field(&db, "SELECT body FROM files")?, "");
+    scan(&db, &cancel, |_| {})?;
+    assert_eq!(extract::indexed(&db, &id, None)?["body"], body);
+    assert_eq!(fs::read_to_string(src)?, body);
+    assert_eq!(fs::read_to_string(root.join("另一位置.txt"))?, body);
+    Ok(())
+}

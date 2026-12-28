@@ -581,3 +581,56 @@ fn evidence_keeps_sources_and_exceptions() {
     let body = screen(&mut app, 120, 26);
     assert!(body.contains("冲突") && body.contains("待核实") && body.contains("已核实"));
 }
+
+#[test]
+fn recent_view_and_suggested_group_review() {
+    let db = database();
+    db.execute_batch(
+        "INSERT INTO inventory_sources(id,path,files) VALUES(1,'/lab',2);
+        INSERT INTO inventory_directories VALUES(1,1,'/lab');
+        INSERT INTO inventory_items VALUES(1,1,'001.md',8,1),(2,1,'002.md',9,2);
+        INSERT INTO inventory_recent(item_id,change) VALUES(1,'modified'),(2,'added');
+        INSERT INTO suggestions VALUES('draft:lab','study','合成测试');
+        INSERT INTO suggestion_items VALUES('draft:lab',1,'星云密度','第一段');",
+    )
+    .unwrap();
+    let mut app = App::new(&db, "sandbox", Look::new(false, false)).unwrap();
+    assert!(app.sections.contains(&Section::Recent));
+    keypress(&mut app, Key::F(6));
+    let page = screen(&mut app, 125, 30);
+    assert!(page.contains("最近更新") && page.contains("002.md"));
+    keypress(&mut app, Key::Enter);
+    assert!(matches!(&app.overlay,Overlay::Sheet(s) if s.locate));
+    keypress(&mut app, Key::Esc);
+    keypress(&mut app, Key::Char('a'));
+    keypress(&mut app, Key::Esc);
+    app.navigate(Section::Research).unwrap();
+    assert_eq!(app.id(), "draft:lab");
+    assert!(screen(&mut app, 125, 30).contains("待核实"));
+    keypress(&mut app, Key::Char('f'));
+    assert!(screen(&mut app, 125, 30).contains("星云密度"));
+    keypress(&mut app, Key::Esc);
+    keypress(&mut app, Key::Char('g'));
+    keypress(&mut app, Key::Enter);
+    assert!(matches!(&app.overlay,Overlay::Sheet(s) if !s.yes));
+    keypress(&mut app, Key::Enter);
+    assert_eq!(app.id(), "draft:lab");
+    app.command(Command::ReviewDraft(false)).unwrap();
+    keypress(&mut app, Key::Right);
+    keypress(&mut app, Key::Enter);
+    assert!(app.rows.is_empty());
+    assert_eq!(crate::files::inventory::count(&db).unwrap(), 2);
+}
+
+#[test]
+fn capture_and_lookup_bindings_leave_reserved_keys_alone() {
+    let map = Shortcuts::parse("R", "b").unwrap();
+    assert_eq!(map.map('r'), Some('n'));
+    assert_eq!(map.map('b'), Some('k'));
+    assert_eq!(map.map('k'), None);
+    assert_eq!(map.map('c'), Some('c'));
+    assert_eq!(map.label("Ctrl+K   全库查找"), "Ctrl+B   全库查找");
+    for v in ["", "c", "z", "m", "P", "v", "b", "Ctrl+n"] {
+        assert!(Shortcuts::parse(v, "B").is_err());
+    }
+}

@@ -39,7 +39,7 @@ fn guard(db: &Connection, path: &Path) -> Result<Guard> {
     let name = abs.file_name().context("请输入具体文件名")?;
     let dir = trusted_directory(abs.parent().context("文件路径缺少父目录")?)?;
     let path = dir.join(name);
-    let mut stmt = db.prepare("SELECT id,path FROM roots")?;
+    let mut stmt = db.prepare("SELECT id,path FROM roots ORDER BY length(path) DESC")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let root = PathBuf::from(row.get::<_, String>(1)?);
@@ -47,6 +47,10 @@ fn guard(db: &Connection, path: &Path) -> Result<Guard> {
             continue;
         }
         ensure!(validate_root(db, &root)? == root, "根目录已变更");
+        let mut sub = db.prepare("SELECT path FROM root_boundaries WHERE parent=?")?;
+        for item in sub.query_map([row.get::<_, String>(0)?], |r| r.get::<_, String>(0))? {
+            ensure!(!in_scope(&dir, Path::new(&item?)), "子目录未授权");
+        }
         let rel = path.strip_prefix(&root).context("路径越界")?;
         ensure!(
             !rel.components().any(|c| excluded(c.as_os_str())),
@@ -182,6 +186,18 @@ fn finish(db: &Connection, id: &str, plan: &Plan) -> Result<()> {
         ON CONFLICT(file_id,path) DO UPDATE SET root_id=excluded.root_id, last_seen=CURRENT_TIMESTAMP,
         state='available',mtime_ns=excluded.mtime_ns,fingerprint=excluded.fingerprint,scan_token=excluded.scan_token",
         params![plan.file_id,plan.target_root,to,plan.mtime_ns,plan.fingerprint])?;
+    if plan.source_root == plan.target_root {
+        // 仅同步本机同一授权目录内的路径，活动历史保留原样。
+        let device = crate::workspace::device();
+        db.execute("UPDATE OR REPLACE project_favorites SET path=?1 WHERE path=?2 AND root_id=?3 AND device=?4",
+            params![to,from,plan.source_root,device])?;
+        db.execute("UPDATE OR REPLACE reading_positions SET path=?1 WHERE path=?2 AND file_id=?3 AND device=?4",
+            params![to,from,plan.file_id,device])?;
+        db.execute(
+            "UPDATE work_context SET anchor=?1 WHERE anchor=?2 AND route='project' AND device=?3",
+            params![to, from, device],
+        )?;
+    }
     db.execute("UPDATE operations SET state='done' WHERE id=?1", [id])?;
     if let Some(prior) = &plan.undo_of {
         ensure!(

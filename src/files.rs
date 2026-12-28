@@ -16,11 +16,15 @@ use uuid::Uuid;
 pub mod extract;
 pub mod inventory;
 mod operations;
-mod platform;
+pub(crate) mod platform;
 mod scanner;
 
 pub use operations::{execute, preview_move, preview_undo, recover};
-pub(crate) use scanner::sensitive;
+pub(crate) use scanner::{scan_observed, sensitive};
+
+pub(crate) fn valid_watched_root(db: &Connection, path: &Path) -> bool {
+    validate_root(db, path).is_ok()
+}
 pub use scanner::{add_root, preview_root, preview_root_cancel, remove_root, scan};
 
 fn text(path: &Path) -> Result<&str> {
@@ -131,7 +135,7 @@ fn excluded(part: &OsStr) -> bool {
         .any(|s| name.ends_with(s))
 }
 
-fn validate_components(path: &Path) -> Result<()> {
+pub(crate) fn validate_components(path: &Path) -> Result<()> {
     for component in path.components() {
         match component {
             Component::ParentDir => bail!("路径越界，不能使用 .."),
@@ -150,7 +154,7 @@ fn validate_components(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn normalized(path: &Path) -> Result<PathBuf> {
+pub(crate) fn normalized(path: &Path) -> Result<PathBuf> {
     let path = fs::canonicalize(path)?;
     #[cfg(windows)]
     if let Some(s) = text(&path)?.strip_prefix(r"\\?\") {
@@ -159,7 +163,7 @@ fn normalized(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn in_scope(path: &Path, root: &Path) -> bool {
+pub(crate) fn in_scope(path: &Path, root: &Path) -> bool {
     #[cfg(windows)]
     return Path::new(&path.to_string_lossy().to_lowercase())
         .starts_with(root.to_string_lossy().to_lowercase());
@@ -180,7 +184,7 @@ fn private_area(db: &Connection) -> Result<Option<PathBuf>> {
         .transpose()
 }
 
-fn trusted_directory(path: &Path) -> Result<PathBuf> {
+pub(crate) fn trusted_directory(path: &Path) -> Result<PathBuf> {
     validate_components(path)?;
     let abs = std::path::absolute(path)?;
     for parent in abs.ancestors().collect::<Vec<_>>().into_iter().rev() {
@@ -199,6 +203,11 @@ fn validate_root(db: &Connection, path: &Path) -> Result<PathBuf> {
     writable(db)?;
     let root = trusted_directory(path)?;
     ensure!(root.parent().is_some(), "请逐个选择项目目录，不可授权整盘");
+    ensure!(
+        !inventory::unavailable(&fs::symlink_metadata(&root)?)
+            && !root.join(".olympusignore").try_exists()?,
+        "目录已排除或离线"
+    );
     ensure!(!root.file_name().is_some_and(excluded)
         && !root.components().any(|c| matches!(c, Component::Normal(s) if matches!(
             s.to_string_lossy().to_ascii_lowercase().as_str(), ".ssh"|".git"|".gnupg"|".aws"|".kube"|".hg"|".svn"))),
@@ -252,7 +261,7 @@ fn find_path(
     id: &str,
     original: bool,
     selected: Option<&str>,
-) -> Result<(PathBuf, Value)> {
+) -> Result<(PathBuf, Value, Option<PathBuf>)> {
     if !original && !crate::db::is_demo(db) {
         let project = db
             .query_row(
@@ -269,7 +278,7 @@ fn find_path(
             let path = Path::new(&dir);
             ensure!(path.is_absolute(), "项目路径无效");
             let folder = inventory::project_folder(db, path)?;
-            return Ok((folder, json!({"path":dir,"original":false})));
+            return Ok((folder, json!({"path":dir,"original":false}), None));
         }
     }
     let (stored, base, hash) = db
@@ -322,7 +331,88 @@ fn find_path(
     } else {
         Path::new(&stored).parent().context("路径缺少父目录")?
     };
-    Ok((target, json!({"path":display,"original":opened})))
+    let item = (!opened && metadata.is_file()).then_some(path);
+    Ok((target, json!({"path":display,"original":opened}), item))
+}
+
+pub(crate) fn inspect_location(db: &Connection, id: &str, candidate: &Path) -> Result<Value> {
+    writable(db)?;
+    validate_components(candidate)?;
+    ensure!(candidate.is_absolute(), "请填写已授权目录中的绝对路径");
+    let expected: String =
+        db.query_row("SELECT content_hash FROM files WHERE id=?", [id], |r| {
+            r.get(0)
+        })?;
+    let authorized = crate::catalog::rows(
+        db,
+        "SELECT id,path FROM roots ORDER BY length(path) DESC",
+        [],
+    )?;
+    let row = authorized
+        .iter()
+        .find(|r| in_scope(candidate, Path::new(r["path"].as_str().unwrap_or(""))))
+        .context("此位置不在已授权范围")?;
+    let root = validate_root(db, Path::new(row["path"].as_str().context("缺少目录")?))?;
+    let parent = trusted_directory(candidate.parent().context("缺少父目录")?)?;
+    let path = parent.join(candidate.file_name().context("缺少文件名")?);
+    let relative = path.strip_prefix(&root).context("位置越界")?;
+    ensure!(
+        !relative.components().any(|c| excluded(c.as_os_str()))
+            && !private_area(db)?.is_some_and(|d| in_scope(&path, &d)),
+        "此位置已排除"
+    );
+    let _guard = platform::guard_directory(&parent)?;
+    let mut file = checked_file(&path)?;
+    let fingerprint = platform::fingerprint(&file)?;
+    let mtime = modified(&file.metadata()?)?;
+    let (actual, _) = scanner::digest(&mut file, false, &AtomicBool::new(false))?;
+    Ok(
+        json!({"id":id,"root":row["id"],"path":path,"actual":actual,"expected":expected,"mtime":mtime,"fingerprint":fingerprint}),
+    )
+}
+
+pub(crate) fn accept_location(db: &Connection, preview: &Value) -> Result<()> {
+    let tx = immediate(db)?;
+    let path = preview["path"].as_str().context("路径为空")?;
+    let id = preview["id"].as_str().context("没有原始记录")?;
+    ensure!(
+        preview["actual"] == preview["expected"]
+            && inspect_location(&tx, id, Path::new(path))? == *preview,
+        "内容或位置有变化，请重新核对"
+    );
+    tx.execute(
+        "UPDATE locations SET state='changed' WHERE path=?1 AND file_id!=?2 AND state!='changed'",
+        [path, id],
+    )?;
+    tx.execute("INSERT INTO locations(file_id,root_id,path,mtime_ns,fingerprint,scan_token)
+        VALUES(?,?,?,?,?,'manual') ON CONFLICT(file_id,path) DO UPDATE SET
+         root_id=excluded.root_id,state='available',last_seen=CURRENT_TIMESTAMP,mtime_ns=excluded.mtime_ns,
+         fingerprint=excluded.fingerprint,scan_token=excluded.scan_token",
+        params![id,preview["root"].as_str(),path,preview["mtime"].as_i64(),preview["fingerprint"].as_str()])?;
+    crate::workspace::activity(&tx, "LINK", id, "核对位置", path)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_source(db: &Connection, id: &str, selected: &str) -> Result<()> {
+    ensure!(!crate::db::is_demo(db), "演示只读");
+    #[cfg(windows)]
+    let selected = &*selected.replace('/', "\\");
+    let (base, hash): (String, String) = db.query_row(
+        "SELECT r.path,f.content_hash FROM locations l
+        JOIN roots r ON l.root_id=r.id JOIN files f ON f.id=l.file_id
+        WHERE f.id=? AND l.path=? AND l.state='available'",
+        [id, selected],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let path = Path::new(selected);
+    let root = trusted_directory(Path::new(&base))?;
+    let parent = trusted_directory(path.parent().context("缺少父目录")?)?;
+    ensure!(in_scope(&parent, &root), "材料不在授权目录中");
+    let mut file = checked_file(path)?;
+    let (current, _) = scanner::digest(&mut file, false, &AtomicBool::new(false))?;
+    ensure!(hash == current, "材料已改变，请重新扫描");
+    Ok(())
 }
 
 pub fn open(db: &Connection, id: &str, original: bool) -> Result<Value> {
@@ -330,23 +420,77 @@ pub fn open(db: &Connection, id: &str, original: bool) -> Result<Value> {
 }
 
 pub fn open_at(db: &Connection, id: &str, original: bool, selected: Option<&str>) -> Result<Value> {
-    let (target, result) = find_path(db, id, original, selected)?;
-    launch(&target)?;
+    let (target, result, item) = find_path(db, id, original, selected)?;
+    launch(&target, item.as_deref())?;
     Ok(result)
 }
 
-pub fn locate_inventory(db: &Connection, id: i64) -> Result<()> {
-    launch(&inventory::locate(db, id)?)
+pub struct OpenPath {
+    target: PathBuf,
+    item: Option<PathBuf>,
+}
+impl OpenPath {
+    pub fn open(self) -> Result<()> {
+        launch(&self.target, self.item.as_deref())
+    }
 }
 
-fn launch(target: &Path) -> Result<()> {
+pub fn project_path(db: &Connection, id: &str) -> Result<OpenPath> {
+    Ok(OpenPath {
+        target: crate::workspace::project_folder(db, id)?,
+        item: None,
+    })
+}
+
+pub fn attached_path(db: &Connection, id: &str, original: bool, path: &str) -> Result<OpenPath> {
+    let (target, _, item) = find_path(db, id, original, Some(path))?;
+    Ok(OpenPath { target, item })
+}
+
+pub fn inventory_path(db: &Connection, id: i64, original: bool) -> Result<OpenPath> {
+    let item = inventory::located_file(db, id)?;
+    if original && can_open(&item, &fs::symlink_metadata(&item)?) {
+        ensure!(inventory::located_file(db, id)? == item, "文件已变更");
+        return Ok(OpenPath {
+            target: item,
+            item: None,
+        });
+    }
+    Ok(OpenPath {
+        target: item.parent().context("文件位置无效")?.to_owned(),
+        item: Some(item),
+    })
+}
+
+pub fn locate_inventory(db: &Connection, id: i64) -> Result<()> {
+    inventory_path(db, id, false)?.open()
+}
+
+fn launch(target: &Path, item: Option<&Path>) -> Result<()> {
     #[cfg(windows)]
     let launcher = PathBuf::from(std::env::var_os("SystemRoot").context("找不到系统目录")?)
         .join("explorer.exe");
     #[cfg(not(windows))]
     let launcher = Path::new("/usr/bin/xdg-open");
-    Command::new(launcher)
-        .arg(target)
+    let mut command = Command::new(launcher);
+    #[cfg(windows)]
+    if let Some(path) = item {
+        use std::os::windows::process::CommandExt;
+        validate_components(path)?;
+        ensure!(
+            path.is_absolute() && path.parent() == Some(target),
+            "文件位置无效"
+        );
+        command.raw_arg(format!("/select,\"{}\"", text(path)?));
+    } else {
+        command.arg(target);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = item;
+        command.arg(target);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

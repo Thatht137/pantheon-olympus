@@ -62,14 +62,14 @@ def terminal(env, args, steps, cols=128, expected=0):
 
 def verify(exe, base):
     env = dict(os.environ, OLYMPUS_HOME=str(base / "workspaces"), TERM="xterm-256color")
-    main = [exe, "--demo", "--lang", "en"]
+    main = [exe, "--demo", "--classic", "--lang", "en"]
     colors = dict(env, COLORTERM="truecolor")
     colors.pop("NO_COLOR", None)
     terminal(colors, [*main, "--theme", "vellum"], [
         (b"48;2;246;239;220", b"\x1bOR"),
         (b"48;2;244;248;253", b"q"),
     ])
-    terminal(colors, [exe], [
+    terminal(colors, [exe,"--classic"], [
         (b"OLYMPUS", b"\x1bOR"), (b"48;2;246;239;220", b"1"),
         (b"demo", b"q"),
     ])
@@ -89,9 +89,9 @@ def verify(exe, base):
     for cols in (69, 88, 129):
         terminal(env, main, [(b"demo", b"/"), (b"", b"SB25\r"), (b"", b"\x1bOQ"),
                              (b"", b"\r"), (b"", b"\x1b"), (b"", b"q")], cols)
-    terminal(env, [exe], [(b"OLYMPUS", b"1"), (b"demo", b"\x03")])
+    terminal(env, [exe,"--classic"], [(b"OLYMPUS", b"1"), (b"demo", b"\x03")])
     terminal(env, [exe, "about", "--fun"], [(b"Programmer", b"\x1b[C"), (b"Probably", b"q")])
-    work = [exe, "--workspace", "scratch"]
+    work = [exe, "--classic", "--workspace", "scratch"]
     source, target = base / "root" / "001.txt", base / "root" / "002.txt"
     source.parent.mkdir()
     source.write_text("synthetic", encoding="utf8")

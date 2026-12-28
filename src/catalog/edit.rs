@@ -153,7 +153,10 @@ fn evidence(db: &Connection, id: &str, data: &Value) -> Result<String> {
         attach(db, id, file)?;
     }
     let origin = field(data, "origin")?.unwrap_or("manual");
-    ensure!(matches!(origin, "manual" | "ocr" | "model"), "来源类型无效");
+    ensure!(
+        matches!(origin, "manual" | "ocr" | "model" | "review"),
+        "来源类型无效"
+    );
     db.execute(
         "INSERT INTO evidence(id,record_id,field,value,file_id,locator,origin,review_state)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",

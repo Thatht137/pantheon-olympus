@@ -6,12 +6,20 @@ use std::{
     time::Duration,
 };
 
+pub mod upgrade;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_core.sql"),
     include_str!("../migrations/002_files.sql"),
     include_str!("../migrations/003_extensions.sql"),
     include_str!("../migrations/004_inventory.sql"),
     include_str!("../migrations/005_collections.sql"),
+    include_str!("../migrations/006_updates.sql"),
+    include_str!("../migrations/007_workspace.sql"),
+    include_str!("../migrations/008_materials.sql"),
+    include_str!("../migrations/009_memory.sql"),
+    include_str!("../migrations/010_tasks.sql"),
+    include_str!("../migrations/011_lookup.sql"),
+    include_str!("../migrations/012_worksets.sql"),
 ];
 const APP: i64 = 0x4f4c5950;
 const FILE: &str = "olympus.sqlite";
@@ -150,8 +158,13 @@ pub fn migrate(db: &Connection) -> Result<()> {
         return Ok(());
     }
     let tx = db.unchecked_transaction()?;
+    apply_steps(&tx, version as usize)?;
+    tx.commit()?;
+    Ok(())
+}
+fn apply_steps(tx: &Connection, version: usize) -> Result<()> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);")?;
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(version) {
         tx.execute_batch(sql)?;
         tx.execute(
             "INSERT INTO schema_migrations(version) VALUES(?)",
@@ -160,7 +173,6 @@ pub fn migrate(db: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", index + 1)?;
     }
     tx.pragma_update(None, "application_id", APP)?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -244,9 +256,10 @@ pub fn open(name: &str, create: bool) -> Result<Connection> {
                     r.get(0)
                 })?;
             ensure!(stored == mode, "工作区类型不匹配");
-            if !demo {
-                snapshot(&db, &format!("before-v{version}-"))?;
-            }
+            ensure!(
+                demo,
+                "工作区版本 {version}，请先预览 upgrade 并确认升级，或用界面只读查看"
+            );
         }
     }
     migrate(&db)?;
@@ -349,18 +362,24 @@ fn snapshot(db: &Connection, prefix: &str) -> Result<PathBuf> {
         .parent()
         .unwrap()
         .join("backups");
-    safe_path(&dir)?;
-    mkdir(&dir)?;
     let path = dir.join(format!("{prefix}{}.sqlite", uuid::Uuid::new_v4()));
-    let temp = tempfile::NamedTempFile::new_in(&dir)?.into_temp_path();
+    snapshot_to(db, &path)?;
+    Ok(path)
+}
+
+fn snapshot_to(db: &Connection, path: &Path) -> Result<()> {
+    safe_path(path)?;
+    let dir = path.parent().context("备份路径无效")?;
+    mkdir(dir)?;
+    let temp = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
     db.backup(rusqlite::DatabaseName::Main, &temp, None)?;
     {
         let copy = Connection::open(&temp)?;
         copy.pragma_update(None, "journal_mode", "DELETE")?;
         verify(&copy)?;
     }
-    temp.persist_noclobber(&path)?;
-    Ok(path)
+    temp.persist_noclobber(path)?;
+    Ok(())
 }
 
 pub fn restore(name: &str, source: &Path) -> Result<()> {
@@ -391,7 +410,10 @@ pub fn restore(name: &str, source: &Path) -> Result<()> {
             [],
         )?;
         db.execute("DELETE FROM settings WHERE key!='mode'", [])?;
-        db.execute("DELETE FROM handoffs", [])?;
+        db.execute_batch("DELETE FROM handoffs; DELETE FROM task_trust; DELETE FROM git_snapshot; DELETE FROM review_sources;
+              INSERT INTO settings VALUES('watch_inventory','off');
+              UPDATE project_state SET git_enabled=0;
+              UPDATE task_runs SET state='unknown' WHERE state IN ('running','starting','stopping');")?;
         db.pragma_update(None, "journal_mode", "DELETE")?;
         doctor(&db)?;
     }

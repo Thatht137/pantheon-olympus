@@ -401,11 +401,79 @@ fn inspect(program: &Path, home: &Path, root: &Path, stop: &AtomicBool) -> Resul
     }))
 }
 
+pub fn cached_repositories(db: &Connection) -> Result<Value> {
+    let mut rows = Vec::new();
+    if !crate::db::is_demo(db)
+        && crate::workspace::preference(db, "history")?.as_deref() != Some("off")
+    {
+        let mut query=db.prepare("SELECT c.data,c.sampled FROM git_snapshot c
+            JOIN project_state s ON s.record_id=c.project
+            JOIN project_paths p ON p.record_id=c.project AND p.path=c.path
+            LEFT JOIN project_devices d ON d.device=c.device AND d.project=c.project
+            WHERE c.device=? AND p.is_git=1 AND s.git_enabled=1 AND (d.path IS NULL OR d.path=c.path)
+            ORDER BY p.rowid")?;
+        let mut iter = query.query([crate::workspace::device()])?;
+        while let Some(r) = iter.next()? {
+            if let Ok(mut row @ Value::Object(_)) =
+                serde_json::from_str::<Value>(&r.get::<_, String>(0)?)
+            {
+                row["sampled"] = json!(r.get::<_, String>(1)?);
+                row["cached"] = json!(true);
+                rows.push(row);
+            }
+        }
+    }
+    Ok(json!({"rows":rows}))
+}
+
+pub fn remember_repositories(db: &Connection, snapshot: &Value) -> Result<()> {
+    if crate::db::is_demo(db)
+        || crate::workspace::preference(db, "history")?.as_deref() == Some("off")
+    {
+        return Ok(());
+    }
+    let Some(at) = snapshot["updated_at"].as_str() else {
+        return Ok(());
+    };
+    let tx = db.unchecked_transaction()?;
+    let device = crate::workspace::device();
+    for row in snapshot["rows"].as_array().into_iter().flatten() {
+        let (Some(project), Some(path)) = (row["project_id"].as_str(), row["path"].as_str()) else {
+            continue;
+        };
+        if row["state"] != "ready" {
+            continue;
+        }
+        tx.execute("INSERT OR REPLACE INTO git_snapshot(device,project,path,sampled,data)
+            SELECT ?1,?2,?3,?4,?5 FROM project_paths p JOIN project_state s ON s.record_id=p.record_id
+            LEFT JOIN project_devices d ON d.device=?1 AND d.project=s.record_id
+            WHERE s.git_enabled=1 AND p.is_git=1 AND p.record_id=?2 AND p.path=?3 AND (d.path IS NULL OR d.path=p.path)",
+            rusqlite::params![device,project,path,at,row.to_string()])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn repositories(db: &Connection) -> Result<Value> {
     repositories_until(db, &AtomicBool::new(false))
 }
 
 pub fn repositories_until(db: &Connection, stop: &AtomicBool) -> Result<Value> {
+    list(db, stop, false, None)
+}
+pub fn approved_repositories(
+    db: &Connection,
+    stop: &AtomicBool,
+    progress: Option<&std::sync::mpsc::Sender<Value>>,
+) -> Result<Value> {
+    list(db, stop, true, progress)
+}
+fn list(
+    db: &Connection,
+    stop: &AtomicBool,
+    approved: bool,
+    progress: Option<&std::sync::mpsc::Sender<Value>>,
+) -> Result<Value> {
     ensure!(!stop.load(Ordering::Relaxed), "已取消");
     if crate::db::is_demo(db) {
         return Ok(json!({
@@ -418,22 +486,43 @@ pub fn repositories_until(db: &Connection, stop: &AtomicBool) -> Result<Value> {
     }
     let mut stmt = db.prepare(
         "SELECT p.record_id,r.title,p.path FROM project_paths p
-        JOIN roots a ON a.path=p.path AND a.record_id=p.record_id
-        JOIN records r ON p.record_id=r.id WHERE p.is_git=1 ORDER BY r.title,p.path",
+        LEFT JOIN roots a ON a.path=p.path AND a.record_id=p.record_id
+        JOIN records r ON p.record_id=r.id WHERE p.is_git=1 AND
+            NOT EXISTS(SELECT 1 FROM project_devices d WHERE d.device=?2 AND d.project=r.id AND d.path!=p.path) AND
+            ((?1=0 AND a.id IS NOT NULL) OR (?1=1 AND EXISTS(
+                SELECT 1 FROM project_state s WHERE s.record_id=r.id AND s.git_enabled=1)))
+            ORDER BY r.title,p.path",
     )?;
     let repositories = stmt
-        .query_map([], |row| {
-            Ok(Repository {
-                project_id: row.get(0)?,
-                title: row.get(1)?,
-                path: PathBuf::from(row.get::<_, String>(2)?),
-            })
-        })?
+        .query_map(
+            rusqlite::params![approved, crate::workspace::device()],
+            |row| {
+                Ok(Repository {
+                    project_id: row.get(0)?,
+                    title: row.get(1)?,
+                    path: PathBuf::from(row.get::<_, String>(2)?),
+                })
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut rows = Vec::new();
     if !repositories.is_empty() {
+        // 先给出已授权工作树的分支，状态命令完成前不显示变更数。
+        if let Some(tx) = progress {
+            for repo in &repositories {
+                ensure!(!stop.load(Ordering::Relaxed), "已取消");
+                if let Ok(Head { branch, commit }) = head(&repo.path.join(".git")) {
+                    let mut detail = vec![format!("分支 {branch}")];
+                    if let Some(id) = &commit {
+                        detail.push(format!("最近提交 {}", &id[..12]));
+                    }
+                    let _ = tx.send(json!({"project_id":repo.project_id, "path":repo.path,
+                        "state":"head","branch":branch,"commit":commit,"detail":detail}));
+                }
+            }
+        }
         let roots = db
-            .prepare("SELECT path FROM roots")?
+            .prepare("SELECT path FROM roots UNION SELECT path FROM project_paths")?
             .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let program = executable(&roots);
@@ -458,6 +547,9 @@ pub fn repositories_until(db: &Connection, stop: &AtomicBool) -> Result<Value> {
             row["path"] = json!(repo.path);
             if let Some(detail) = row["detail"].as_array_mut() {
                 detail.push(json!(repo.path));
+            }
+            if let Some(tx) = progress {
+                let _ = tx.send(row.clone());
             }
             rows.push(row);
         }

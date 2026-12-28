@@ -1,3 +1,4 @@
+mod acropolis;
 mod action;
 mod assist;
 mod desk;
@@ -6,6 +7,7 @@ mod editor;
 mod harness;
 mod icons;
 mod paint;
+mod start;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -106,12 +108,19 @@ impl Screen {
                 e
             }
         };
+        if matches!(ev, Event::Mouse(_)) && std::env::var_os("OLYMPUS_NO_MOUSE").is_some() {
+            return Ok(None);
+        }
         Ok(filter_key(ev, editing))
     }
 }
 
 fn restore() {
-    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    let _ = execute!(
+        io::stdout(),
+        event::DisableMouseCapture,
+        DisableBracketedPaste
+    );
     let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
     let _ = terminal::disable_raw_mode();
 }
@@ -140,6 +149,74 @@ fn ctrl(event: &Event, c: char) -> bool {
     matches!(event,Event::Key(KeyEvent { code:Key::Char(k), modifiers, ..}) if *k==c && modifiers.contains(KeyModifiers::CONTROL))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shortcuts {
+    note: char,
+    search: char,
+}
+
+impl Shortcuts {
+    fn parse(note: &str, search: &str) -> Result<Self> {
+        let read = |key: &str| -> Result<char> {
+            let mut chars = key.chars();
+            let c = chars.next().unwrap_or_default().to_ascii_lowercase();
+            ensure!(
+                chars.next().is_none() && "abdefgklnortuwxy".contains(c),
+                "快捷键请使用单个字母 ABDEFGKLNORTUWXY"
+            );
+            Ok(c)
+        };
+        let map = Self {
+            note: read(note)?,
+            search: read(search)?,
+        };
+        ensure!(map.note != map.search, "速记和查找不能使用同一个快捷键");
+        Ok(map)
+    }
+
+    fn load() -> Result<Self> {
+        Self::parse(
+            &std::env::var("OLYMPUS_NOTE_KEY").unwrap_or_else(|_| "n".into()),
+            &std::env::var("OLYMPUS_SEARCH_KEY").unwrap_or_else(|_| "k".into()),
+        )
+    }
+
+    fn map(self, key: char) -> Option<char> {
+        match key.to_ascii_lowercase() {
+            'c' | 'p' | 'z' => Some(key.to_ascii_lowercase()),
+            c if c == self.note => Some('n'),
+            c if c == self.search => Some('k'),
+            _ => None,
+        }
+    }
+
+    fn label(&self, line: &str) -> String {
+        if line.starts_with("Ctrl+K") {
+            line.replacen(
+                "Ctrl+K",
+                &format!("Ctrl+{}", self.search.to_ascii_uppercase()),
+                1,
+            )
+        } else if line.starts_with("Ctrl+N") {
+            line.replacen(
+                "Ctrl+N",
+                &format!("Ctrl+{}", self.note.to_ascii_uppercase()),
+                1,
+            )
+        } else {
+            line.into()
+        }
+    }
+}
+
+static COMMANDS: std::sync::OnceLock<Shortcuts> = std::sync::OnceLock::new();
+fn shortcuts() -> Shortcuts {
+    COMMANDS.get().copied().unwrap_or(Shortcuts {
+        note: 'n',
+        search: 'k',
+    })
+}
+
 fn filter_key(mut event: Event, editing: bool) -> Option<Event> {
     if let Event::Key(k) = &mut event {
         if !editing {
@@ -148,10 +225,12 @@ fn filter_key(mut event: Event, editing: bool) -> Option<Event> {
             {
                 return None;
             }
-            if k.modifiers.contains(KeyModifiers::CONTROL)
-                && !matches!(k.code, Key::Char('c' | 'p'))
-            {
-                return None;
+            if k.modifiers.contains(KeyModifiers::CONTROL) {
+                let Key::Char(c) = k.code else { return None };
+                k.code = Key::Char(shortcuts().map(c)?);
+                if k.kind == KeyEventKind::Repeat {
+                    return None;
+                }
             }
             if let Key::Char(c @ ('Q' | 'J' | 'K')) = k.code {
                 k.code = Key::Char(c.to_ascii_lowercase());
@@ -212,6 +291,7 @@ fn choose_workspace(screen: &mut Screen, look: &mut Look) -> Result<Option<(Stri
     let mut input: Option<Editor> = None;
     let mut existing: Option<Vec<String>> = None;
     loop {
+        let mut hits = vec![];
         screen.draw(|f| {
             let area = f.area();
             f.render_widget(ratatui::widgets::Block::default().style(look.base()), area);
@@ -262,6 +342,7 @@ fn choose_workspace(screen: &mut Screen, look: &mut Look) -> Result<Option<(Stri
                 let visible = usize::from(body.height.saturating_sub(1));
                 let start = offset(cursor, names.len(), visible);
                 for (row, name) in names.iter().skip(start).take(visible).enumerate() {
+                    hits.push((start::row(body, row as u16), row + start));
                     let active = row + start == cursor;
                     let label = format!(" {}  {name}", if active { "▸" } else { " " });
                     look.text(
@@ -279,6 +360,7 @@ fn choose_workspace(screen: &mut Screen, look: &mut Look) -> Result<Option<(Stri
             } else {
                 for (i, name) in choices.iter().enumerate() {
                     let row = i as u16 * if compact { 1 } else { 2 };
+                    hits.push((start::row(body, row), i));
                     let active = cursor == i;
                     let line = format!(" {}  {}   {name}", if active { "▸" } else { " " }, i + 1);
                     look.text(
@@ -331,7 +413,12 @@ fn choose_workspace(screen: &mut Screen, look: &mut Look) -> Result<Option<(Stri
             continue;
         }
         let count = existing.as_ref().map_or(choices.len(), Vec::len);
-        let code = key(&ev);
+        let code = if let Some(i) = start::clicked(&ev, &hits) {
+            cursor = i;
+            Some(Key::Enter)
+        } else {
+            key(&ev)
+        };
         if let Some(Key::Char(n @ '1'..='3')) = code {
             if existing.is_some() {
                 continue;
@@ -374,23 +461,69 @@ fn choose_workspace(screen: &mut Screen, look: &mut Look) -> Result<Option<(Stri
     }
 }
 
-pub fn run(workspace: Option<String>, mut look: Look, native: bool) -> Result<()> {
+pub fn run(
+    workspace: Option<String>,
+    mut look: Look,
+    native: bool,
+    classic: bool,
+    choose: bool,
+) -> Result<()> {
+    if !classic {
+        let _ = COMMANDS.set(Shortcuts::load()?);
+    }
     let mut screen = Screen::open(native)?;
-    let (name, create) = if let Some(name) = workspace {
-        (name, false)
-    } else if let Some(choice) = choose_workspace(&mut screen, &mut look)? {
-        choice
-    } else {
-        return Ok(());
-    };
-    if create && name != "demo" {
-        ensure!(!db::exists(&name)?, "工作区已存在，请使用打开已有库");
+    if !classic
+        && matches!(screen, Screen::Console(_))
+        && std::env::var_os("OLYMPUS_NO_MOUSE").is_none()
+    {
+        execute!(io::stdout(), event::EnableMouseCapture)?;
     }
-    let db = db::open(&name, create)?;
-    if name != "demo" {
-        files::recover(&db)?;
+    let mut target = workspace.or_else(|| {
+        if classic || choose {
+            None
+        } else {
+            start::last()
+        }
+    });
+    loop {
+        let selected = target.is_none();
+        let (name, create) = if let Some(name) = target.take() {
+            (name, false)
+        } else if let Some(choice) = choose_workspace(&mut screen, &mut look)? {
+            choice
+        } else {
+            return Ok(());
+        };
+        if name != "demo" {
+            if create {
+                ensure!(!db::exists(&name)?, "工作区已存在，请使用打开已有库");
+            } else if let Some(plan) = db::upgrade::plan(&name)? {
+                if !start::upgrade(&mut screen, &mut look, plan)? {
+                    return Ok(());
+                }
+            }
+        }
+        let db = db::open(&name, create)?;
+        if name != "demo" {
+            files::recover(&db)?;
+        }
+        let mut app = App::prepare(&db, &name, look, classic)?;
+        if classic {
+            return classic_loop(&mut screen, &mut app);
+        }
+        if selected && name != "demo" {
+            if let Err(e) = start::remember(&name) {
+                app.fail(e);
+            }
+        }
+        let Some(next) = acropolis::run(app, &mut screen)? else {
+            return Ok(());
+        };
+        look = next;
     }
-    let mut app = App::new(&db, &name, look)?;
+}
+
+fn classic_loop(screen: &mut Screen, app: &mut App<'_>) -> Result<()> {
     loop {
         if let Err(err) = app.tick() {
             app.fail(err);
@@ -398,13 +531,14 @@ pub fn run(workspace: Option<String>, mut look: Look, native: bool) -> Result<()
         screen.draw(|f| app.draw(f))?;
         let editing = matches!(app.overlay, Overlay::Input { .. })
             || matches!(&app.overlay, Overlay::Menu(m) if m.filter.is_some());
-        let Some(ev) = screen.next(
-            app.busy() || app.desk.as_ref().is_some_and(desk::Desk::polling),
-            editing,
-        )?
-        else {
-            continue;
+        let busy = app.busy() || app.desk.as_ref().is_some_and(desk::Desk::polling);
+        let ev = loop {
+            let input = screen.next(busy || app.watch.is_some(), editing)?;
+            if input.is_some() || busy || app.watch.as_ref().is_none_or(|w| w.pending()) {
+                break input;
+            }
         };
+        let Some(ev) = ev else { continue };
         if ctrl(&ev, 'c') {
             break;
         }

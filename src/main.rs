@@ -5,10 +5,14 @@ mod demo;
 mod files;
 mod harness;
 mod journal;
+mod materials;
+mod memory;
 mod model;
 mod monitor;
 mod prometheus;
+mod tasks;
 mod ui;
+mod workspace;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
@@ -41,6 +45,10 @@ struct Args {
     json: bool,
     #[arg(long, global = true)]
     no_color: bool,
+    #[arg(long, help = "使用原版工作台布局")]
+    classic: bool,
+    #[arg(long, conflicts_with_all=["workspace","demo"],help="选择工作区")]
+    choose: bool,
     #[cfg(windows)]
     #[arg(
         long,
@@ -78,6 +86,11 @@ enum Command {
     Harness {
         #[command(subcommand)]
         action: harness::Action,
+    },
+    #[command(about = "预览旧库迁移，--apply 备份并升级")]
+    Upgrade {
+        #[arg(long)]
+        apply: bool,
     },
     #[command(about = "初始化空库，不扫描磁盘")]
     Init,
@@ -259,10 +272,15 @@ enum Command {
 }
 
 fn register(db: &Connection, path: &Path) -> Result<Value> {
-    register_path(db, path, None)
+    register_path(db, path, None, false)
 }
 
-fn register_path(db: &Connection, path: &Path, project: Option<&str>) -> Result<Value> {
+fn register_path(
+    db: &Connection,
+    path: &Path,
+    project: Option<&str>,
+    metadata: bool,
+) -> Result<Value> {
     ensure!(!db::is_demo(db), "演示模式禁止登记真实目录");
     let tx = db.unchecked_transaction()?;
     let id = project
@@ -299,8 +317,10 @@ fn register_path(db: &Connection, path: &Path, project: Option<&str>) -> Result<
         "INSERT INTO project_paths VALUES(?,?,?)",
         params![id, stored, path.join(".git").exists()],
     )?;
+    let watching =
+        metadata && files::inventory::track_project(&tx, root["id"].as_str().context("目录无效")?)?;
     tx.commit()?;
-    Ok(json!({"id":id,"title":title,"path":stored,"root_id":root["id"]}))
+    Ok(json!({"id":id,"title":title,"path":stored,"root_id":root["id"],"metadata":watching}))
 }
 
 fn confirm(plan: &Value) -> Result<bool> {
@@ -341,6 +361,22 @@ enum InventoryAction {
     Refresh,
     #[command(about = "查看来源")]
     Sources,
+    #[command(about = "列出最近更新")]
+    Recent {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    #[command(about = "设置打开界面时自动更新已选来源")]
+    Watch {
+        #[arg(value_parser=["on","off"])]
+        mode: String,
+    },
+    #[command(about = "指定项目父目录，只读发现其一级子目录并登记文件索引来源")]
+    Projects { path: PathBuf },
     #[command(about = "查看收录数量")]
     Stats,
     #[command(about = "查找文件")]
@@ -366,6 +402,16 @@ fn inventory_action(db: &Connection, action: InventoryAction) -> Result<Value> {
             )
         }
         Sources => return inventory::sources(db),
+        Recent {
+            query,
+            offset,
+            limit,
+        } => return inventory::recent(db, &query, offset, limit),
+        Watch { mode } => {
+            inventory::watch::configure(db, mode == "on")?;
+            return Ok(json!({"watch":inventory::watch::enabled(db)?}));
+        }
+        Projects { path } => return Ok(json!({"projects":inventory::watch::projects(db,&path)?})),
         Find {
             query,
             offset,
@@ -385,12 +431,15 @@ fn inventory_action(db: &Connection, action: InventoryAction) -> Result<Value> {
             return Ok(json!({"removed":true}));
         }
         Add { paths } => paths,
-        Refresh => inventory::sources(db)?
-            .as_array()
-            .context("无法获取来源")?
-            .iter()
-            .filter_map(|row| row["path"].as_str().map(PathBuf::from))
-            .collect(),
+        Refresh => {
+            inventory::watch::discover(db)?;
+            inventory::sources(db)?
+                .as_array()
+                .context("无法获取来源")?
+                .iter()
+                .filter_map(|row| row["path"].as_str().map(PathBuf::from))
+                .collect()
+        }
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();
@@ -459,7 +508,7 @@ fn run(args: Args) -> Result<u8> {
         args.workspace
     };
     let Some(command) = args.command else {
-        ui::run(workspace, look, native)?;
+        ui::run(workspace, look, native, args.classic, args.choose)?;
         return Ok(0);
     };
     if matches!(command, Mcp | Harness { .. }) {
@@ -469,6 +518,18 @@ fn run(args: Args) -> Result<u8> {
         );
     }
     let name = workspace.unwrap_or_else(|| "personal".to_owned());
+    if let Upgrade { apply } = command {
+        ensure!(name != "demo", "演示库随版本生成");
+        if let Some(plan) = db::upgrade::plan(&name)? {
+            if apply {
+                db::upgrade::apply(&plan)?;
+            }
+            println!("{}", json!({"workspace":name,"plan":plan,"upgraded":apply}));
+        } else {
+            println!("{}", json!({"workspace":name,"current":true}));
+        }
+        return Ok(0);
+    }
     if let Restore { source } = command {
         db::restore(&name, &source)?;
         println!("{}", json!({"workspace":name,"restored":true}));
@@ -520,7 +581,7 @@ fn run(args: Args) -> Result<u8> {
                 eprintln!("{preview}");
             }
             let mut value = if project.is_some() {
-                register_path(&db, &path, project.as_deref())?
+                register_path(&db, &path, project.as_deref(), false)?
             } else {
                 register(&db, &path)?
             };
@@ -624,9 +685,10 @@ fn run(args: Args) -> Result<u8> {
             if !clear {
                 value
             } else {
-                ensure!(value["method"] != "index", "仅限识别索引");
                 if confirm(
-                    &json!({"clear_extraction":value["file_id"],"linked_records":value["linked_records"],"originals":"保留","backups":"保留"}),
+                    &json!({"clear_extraction":value["file_id"],"linked_records":value["linked_records"],
+                        "revoke_text_requests":value["handoffs"],"remove_clues":value["clues"],"remove_proposals":value["groups"],
+                        "summaries":"保留人工摘要和已确认字段","originals":"保留","backups":"保留"}),
                 )? {
                     files::extract::clear(&db, &value)?
                 } else {
@@ -683,7 +745,7 @@ fn run(args: Args) -> Result<u8> {
         }
         Doctor => db::doctor(&db)?,
         Backup => json!({"backup":db::backup(&db)?}),
-        About { .. } | Restore { .. } => unreachable!(),
+        About { .. } | Restore { .. } | Upgrade { .. } => unreachable!(),
     };
     if args.json {
         println!("{value}");

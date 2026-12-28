@@ -15,6 +15,7 @@ struct Walker<'a> {
     cancel: &'a AtomicBool,
     private: Option<PathBuf>,
     stats: Totals,
+    boundaries: Vec<PathBuf>,
 }
 
 impl Walker<'_> {
@@ -49,10 +50,19 @@ impl Walker<'_> {
                 self.stats.errors += 1;
                 continue;
             };
-            if platform::is_link(&meta) {
+            if inventory::unavailable(&meta) {
                 self.stats.excluded += 1;
             } else if meta.is_dir() {
-                self.walk(&path, visit)?;
+                if self.boundaries.iter().any(|p| in_scope(&path, p))
+                    || entry.file_name().to_string_lossy().starts_with('.')
+                    || path.join(".olympusignore").try_exists().unwrap_or(true)
+                {
+                    self.stats.excluded += 1;
+                } else {
+                    self.walk(&path, visit)?;
+                }
+            } else if meta.is_file() && inventory::file_excluded(&entry.file_name()) {
+                self.stats.excluded += 1;
             } else if meta.is_file() {
                 self.stats.files += 1;
                 self.stats.bytes = self.stats.bytes.saturating_add(meta.len());
@@ -63,6 +73,19 @@ impl Walker<'_> {
     }
 }
 
+pub(super) fn boundaries(db: &Connection, dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut stmt=db.prepare("SELECT path FROM roots UNION SELECT b.path FROM root_boundaries b JOIN roots r ON b.parent=r.id WHERE r.path=?")?;
+    let rows = stmt.query_map([text(dir)?], |r| r.get::<_, String>(0))?;
+    let mut excluded = Vec::new();
+    for path in rows {
+        let path = PathBuf::from(path?);
+        if in_scope(&path, dir) && !in_scope(dir, &path) {
+            excluded.push(path);
+        }
+    }
+    Ok(excluded)
+}
+
 pub fn preview_root(db: &Connection, path: &Path) -> Result<Value> {
     preview_root_cancel(db, path, &AtomicBool::new(false))
 }
@@ -70,14 +93,32 @@ pub fn preview_root(db: &Connection, path: &Path) -> Result<Value> {
 pub fn preview_root_cancel(db: &Connection, path: &Path, cancel: &AtomicBool) -> Result<Value> {
     let root = validate_root(db, path)?;
     let mut walker = Walker {
+        boundaries: boundaries(db, &root)?,
         cancel,
         private: private_area(db)?,
         stats: Totals::default(),
     };
     walker.walk(&root, &mut |_| Ok(()))?;
     let stats = walker.stats;
-    Ok(json!({"path":root, "files":stats.files,"bytes":stats.bytes,
-        "excluded":stats.excluded,"errors":stats.errors,"cancelled":cancel.load(Ordering::Relaxed)}))
+    let projects=crate::catalog::rows(db,"SELECT p.path,r.title FROM project_paths p JOIN records r ON p.record_id=r.id ORDER BY p.path",[])?;
+    let mut related = vec![];
+    for p in projects {
+        let path = Path::new(p["path"].as_str().unwrap_or(""));
+        let parent = in_scope(&root, path);
+        let child = in_scope(path, &root);
+        if parent || child {
+            let relation = match (parent, child) {
+                (true, true) => "same",
+                (true, _) => "parent",
+                _ => "child",
+            };
+            related.push(json!({"title":p["title"],"path":p["path"],"relation":relation}));
+        }
+    }
+    Ok(
+        json!({"path":root, "projects":related,"name":root.file_name().and_then(|s|s.to_str()), "files":stats.files,"bytes":stats.bytes,
+        "excluded":stats.excluded,"errors":stats.errors,"cancelled":cancel.load(Ordering::Relaxed)}),
+    )
 }
 
 pub fn add_root(db: &Connection, path: &Path, record_id: Option<&str>) -> Result<Value> {
@@ -94,6 +135,7 @@ pub fn add_root(db: &Connection, path: &Path, record_id: Option<&str>) -> Result
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut nested = vec![];
     for (id, stored, linked) in existing {
         let path = Path::new(&stored);
         if in_scope(&root, path) && in_scope(path, &root) {
@@ -112,16 +154,40 @@ pub fn add_root(db: &Connection, path: &Path, record_id: Option<&str>) -> Result
             }
             return Ok(json!({"id":id,"path":stored}));
         }
-        ensure!(
-            !in_scope(&root, path) && !in_scope(path, &root),
-            "目录与已登记的根重叠"
-        );
+        if in_scope(&root, path) || in_scope(path, &root) {
+            ensure!(
+                record_id.is_some() && linked.is_some(),
+                "目录与已登记的根重叠，请按项目登记"
+            );
+            nested.push((id, stored));
+        }
     }
     let id = Uuid::new_v4().to_string();
     tx.execute(
         "INSERT INTO roots(id,path,record_id) VALUES(?1,?2,?3)",
         params![id, text(&root)?, record_id],
     )?;
+    for (old, stored) in nested {
+        let child = in_scope(&root, Path::new(&stored));
+        let (parent, boundary) = if child {
+            (old.as_str(), text(&root)?)
+        } else {
+            (id.as_str(), stored.as_str())
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO root_boundaries(parent,path) VALUES(?,?)",
+            [parent, boundary],
+        )?;
+        if child {
+            let prefix = format!("{}{}", boundary, std::path::MAIN_SEPARATOR);
+            tx.execute(
+                "UPDATE roots SET scan_token='' WHERE id=? AND state='scanning'",
+                [parent],
+            )?;
+            tx.execute("UPDATE locations SET root_id=?1,scan_token='' WHERE root_id=?2 AND substr(path,1,length(?3))=?3",
+                params![id,parent,prefix])?;
+        }
+    }
     if let Some(transaction) = inner {
         transaction.commit()?;
     }
@@ -142,6 +208,8 @@ pub fn remove_root(db: &Connection, root_id: &str) -> Result<Value> {
         )?
         .query_map([root_id], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    tx.execute("DELETE FROM task_trust WHERE task IN (SELECT t.id FROM task_definitions t JOIN roots r ON t.project=r.record_id WHERE r.id=?)",[root_id])?;
+    tx.execute("DELETE FROM project_devices WHERE (project,path) IN (SELECT record_id,path FROM roots WHERE id=?)",[root_id])?;
     tx.execute("DELETE FROM project_paths WHERE (record_id,path) IN (SELECT record_id,path FROM roots WHERE id=?1)", [root_id])?;
     ensure!(
         tx.execute("DELETE FROM roots WHERE id=?1", [root_id])? == 1,
@@ -233,6 +301,7 @@ fn index_one(
     path: &Path,
     root_id: &str,
     token: &str,
+    manual: bool,
     cancel: &AtomicBool,
 ) -> Result<Update> {
     let name = text(path)?;
@@ -244,7 +313,8 @@ fn index_one(
         .prepare_cached(
             "UPDATE locations SET state='available',last_seen=CURRENT_TIMESTAMP,scan_token=?1
          WHERE path=?2 AND root_id=?3 AND state!='changed' AND mtime_ns=?4 AND fingerprint=?5
-         AND EXISTS(SELECT 1 FROM files WHERE id=locations.file_id AND size=?6)",
+         AND EXISTS(SELECT 1 FROM files WHERE id=locations.file_id AND size=?6
+              AND NOT (?7 AND media_type='text/plain' AND extraction_state='unindexed' AND size<=?8))",
         )?
         .execute(params![
             token,
@@ -252,7 +322,7 @@ fn index_one(
             root_id,
             mtime,
             fingerprint,
-            meta.len()
+            meta.len(),manual, CONTENT_LIMIT
         ])?;
     if unchanged != 0 {
         return Ok(Update::Unchanged);
@@ -306,14 +376,27 @@ fn index_one(
          root_id=excluded.root_id,state='available',last_seen=CURRENT_TIMESTAMP,
          mtime_ns=excluded.mtime_ns,fingerprint=excluded.fingerprint,scan_token=excluded.scan_token")?
         .execute(params![file_id,root_id,name,mtime,fingerprint,token])?;
+    if state == "indexed" {
+        crate::materials::observe(db, &file_id, path, &body)?;
+        crate::memory::observe(db, &file_id, path, &body)?;
+    }
     Ok(Update::Indexed)
 }
 
 pub fn scan(db: &Connection, cancel: &AtomicBool, progress: impl Fn(usize)) -> Result<Value> {
+    scan_observed(db, cancel, progress, None)
+}
+
+pub(crate) fn scan_observed(
+    db: &Connection,
+    cancel: &AtomicBool,
+    progress: impl Fn(usize),
+    only: Option<&str>,
+) -> Result<Value> {
     writable(db)?;
     let roots = db
-        .prepare("SELECT id,path FROM roots ORDER BY path")?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .prepare("SELECT id,path FROM roots WHERE ?1 IS NULL OR (id=?1 AND id IN (SELECT root_id FROM review_sources)) ORDER BY path")?
+        .query_map([only], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let (mut processed, mut indexed, mut unchanged, mut errors, mut excluded_count) =
         (0usize, 0, 0, 0, 0);
@@ -353,11 +436,16 @@ pub fn scan(db: &Connection, cancel: &AtomicBool, progress: impl Fn(usize)) -> R
                 continue;
             }
         };
-        db.execute(
-            "UPDATE roots SET state='scanning',scan_token=?1 WHERE id=?2",
-            params![token, id],
-        )?;
+        if db.execute(
+            "UPDATE roots SET state='scanning',scan_token=?1 WHERE id=?2 AND
+             (?3 IS NULL OR id IN (SELECT root_id FROM review_sources))",
+            params![token, id, only],
+        )? == 0
+        {
+            continue;
+        }
         let mut walker = Walker {
+            boundaries: boundaries(db, &root)?,
             cancel,
             private: private_area(db)?,
             stats: Totals::default(),
@@ -377,7 +465,7 @@ pub fn scan(db: &Connection, cancel: &AtomicBool, progress: impl Fn(usize)) -> R
                 );
                 batch = Some(tx);
             }
-            match index_one(db, path, &id, &token, cancel) {
+            match index_one(db, path, &id, &token, only.is_none(), cancel) {
                 Ok(Update::Indexed) => indexed += 1,
                 Ok(Update::Unchanged) => unchanged += 1,
                 Ok(Update::Excluded) => excluded_count += 1,
@@ -415,9 +503,10 @@ pub fn scan(db: &Connection, cancel: &AtomicBool, progress: impl Fn(usize)) -> R
         let tx = immediate(db)?;
         ensure!(tx.execute("UPDATE roots SET state=?1,last_scan=CURRENT_TIMESTAMP WHERE id=?2 AND scan_token=?3",
             params![state,id,token])? == 1, "索引根已变更，请重试");
-        if !cancelled {
+        if !cancelled && failures == 0 {
+            crate::materials::bind_sources(&tx, &id)?;
             tx.execute("UPDATE locations SET state=?1 WHERE root_id=?2 AND scan_token!=?3 AND state!='changed'",
-                params![if failures>0 {"offline"} else {"missing"},id,token])?;
+                params!["missing",id,token])?;
         }
         tx.execute("UPDATE evidence SET review_state='stale' WHERE file_id IN
             (SELECT file_id FROM locations WHERE root_id=?1 AND state='changed')

@@ -168,6 +168,7 @@ impl App<'_> {
             "note" => l.t("待核实笔记", "Pending note"),
             "link" => l.t("关联档案", "Link records"),
             "attach" => l.t("关联原件", "Link file"),
+            "organize" => l.t("分组整理", "Organize"),
             _ => l.t("新建档案", "New record"),
         };
         let mut lines = vec![
@@ -184,6 +185,17 @@ impl App<'_> {
         lines.push(field(&plan["suggestion"], "value").into());
         for f in array(&plan, "files") {
             lines.push(format!("{}    {} B", field(f, "name"), f["bytes"]));
+            if action == "organize" {
+                if let Some(group) = f["group"].as_str() {
+                    lines.push(format!(
+                        "  {}    {}",
+                        super::view::label(l, field(f, "category")),
+                        group
+                    ));
+                } else {
+                    lines.push(l.t("  跳过", "  Skip").into())
+                }
+            }
         }
         self.sheet(
             l.t("采纳建议", "Accept proposal"),

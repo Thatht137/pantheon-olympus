@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 mod git;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod pulse;
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(windows)]
@@ -15,7 +16,7 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
-pub use git::{repositories, repositories_until};
+pub use git::{approved_repositories, cached_repositories, remember_repositories, repositories};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = MIB * 1024;
@@ -141,7 +142,7 @@ impl Sampler {
             let memory_text = p.memory.map(size).unwrap_or_else(|| "—".into());
             let name = label(&p.name);
             json!({
-                "title":name,"name":name,"pid":p.pid,"cpu_percent":usage,"memory_bytes":p.memory,
+                "title":name,"name":name,"pid":p.pid,"started":p.times.map(|t|t.start),"cpu_percent":usage,"memory_bytes":p.memory,
                 "summary":format!("PID {}  {cpu_text}  {memory_text}",p.pid),
                 "detail":[format!("PID {}",p.pid),format!("CPU {cpu_text}"),format!("驻留内存 {memory_text}")]
             })
