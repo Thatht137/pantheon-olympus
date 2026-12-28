@@ -945,13 +945,14 @@ fn dialog_mouse_uses_the_same_visible_controls_as_the_keyboard() -> Result<()> {
         fs::create_dir(&assets)?;
         let src = assets.join("原始.txt");
         fs::write(&src, "保持原件")?;
-        crate::files::add_root(&db, &assets, None)?;
+        let index = files::add_root(&db, &assets, None)?;
+        let prefix: String = field(&index, "path").chars().take(20).collect();
         d.direct(Action::RemoveIndex)?;
-        click_word(&mut d, "测试文件", w, h);
+        click_word(&mut d, &prefix, w, h);
         click_word(&mut d, "取消", w, h);
         assert!(db.prepare("SELECT 1 FROM roots")?.exists([])?);
         d.direct(Action::RemoveIndex)?;
-        click_word(&mut d, "测试文件", w, h);
+        click_word(&mut d, &prefix, w, h);
         click_word(&mut d, " 移除索引 ", w, h);
         assert!(!db.prepare("SELECT 1 FROM roots")?.exists([])?);
         assert_eq!(fs::read_to_string(src)?, "保持原件");
@@ -1255,7 +1256,7 @@ fn home_groups_only_consecutive_opens_of_the_same_document() -> Result<()> {
 #[test]
 fn project_distinguishes_same_named_files_without_changing_their_anchors() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let root = tmp.path().join("回声");
+    let root = files::normalized(tmp.path())?.join("回声");
     let first = root.join("初测").join("步骤.md");
     let other = root.join("复测").join("步骤.md");
     for p in [&first, &other] {
@@ -1291,7 +1292,8 @@ fn project_distinguishes_same_named_files_without_changing_their_anchors() -> Re
 #[test]
 fn activities_reopen_the_selected_document_and_keep_the_feed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let dir = tmp.path().join("回声");
+    let base = files::normalized(tmp.path())?;
+    let dir = base.join("回声");
     fs::create_dir(&dir)?;
     let one = dir.join("01.txt");
     let two = dir.join("02.txt");
@@ -1311,7 +1313,7 @@ fn activities_reopen_the_selected_document_and_keep_the_feed() -> Result<()> {
     assert!(
         feed.contains("复查读数")
             && feed.contains("01.txt")
-            && !feed.contains(tmp.path().to_str().unwrap())
+            && !feed.contains(base.to_str().unwrap())
     );
     for _ in 0..2 {
         press(&mut d, Key::Tab);
@@ -1595,7 +1597,7 @@ fn original_count_matches_inventory_and_all_copies() -> Result<()> {
 #[test]
 fn library_filter_keeps_only_indexed_descendants_and_restores_focus() -> Result<()> {
     let scratch = tempfile::tempdir()?;
-    let root = scratch.path().join("归档");
+    let root = files::normalized(scratch.path())?.join("归档");
     let dir = root.join("光路");
     for name in [
         "光路/复测/甲/步骤.MD",
@@ -1692,7 +1694,7 @@ fn palace_mentions_are_quoted_and_confirmed_individually() -> Result<()> {
 #[test]
 fn move_and_undo_keep_favorite_and_stop_in_same_root() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let root = temp.path().join("光源");
+    let root = files::normalized(temp.path())?.join("光源");
     fs::create_dir(&root)?;
     let a = root.join("初测.txt");
     let b = root.join("复测.txt");

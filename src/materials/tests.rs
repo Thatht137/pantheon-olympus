@@ -156,7 +156,8 @@ fn deferred_conflicts_ignored_and_sensitive_fields() -> Result<()> {
 fn new_location_keeps_versions_and_rechecks_content() -> Result<()> {
     let (db, temp, _id, plan) = file_batch()?;
     let image = field(&plan["files"][1], "file_id");
-    let at = temp.path().join("Documents/另存.bmp");
+    let base = files::normalized(temp.path())?;
+    let at = base.join("Documents/另存.bmp");
     fs::write(&at, b"BM\x00\x00example")?;
     let preview = files::inspect_location(&db, image, &at)?;
     fs::write(&at, b"other")?;
@@ -164,7 +165,7 @@ fn new_location_keeps_versions_and_rechecks_content() -> Result<()> {
     let changed = files::inspect_location(&db, image, &at)?;
     assert_ne!(changed["actual"], changed["expected"]);
     assert!(files::accept_location(&db, &changed).is_err());
-    let outside = temp.path().join("other.bmp");
+    let outside = base.join("other.bmp");
     fs::write(&outside, b"BM\x00\x00example")?;
     assert!(files::inspect_location(&db, image, &outside).is_err());
     fs::write(&at, b"BM\x00\x00example")?;

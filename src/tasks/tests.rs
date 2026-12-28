@@ -256,7 +256,7 @@ fn device_root_stays_explicit_and_leased() -> Result<()> {
     let db = Connection::open(&db_path)?;
     let other = Connection::open(&db_path)?;
     let first = ws::project_folder(&db, &s.project)?;
-    let second = temp.path().join("secondary");
+    let second = files::normalized(temp.path())?.join("secondary");
     fs::create_dir(&second)?;
     let alt = second.to_str().unwrap();
     db.execute(
